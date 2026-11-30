@@ -1,0 +1,113 @@
+Decode SOCKS5 UDP packets using only the received bytes.
+
+Pass b[:n] instead of the full caller buffer to socks5.DecodeUDPPacket and
+return len(payload) so truncated datagrams over dirty pooled buffers fail
+cleanly instead of returning a negative read length or stale bytes.
+
+diff --git a/adapter/outbound/socks5.go b/adapter/outbound/socks5.go
+index c5e7fec..f78fe25 100644
+--- a/adapter/outbound/socks5.go
++++ b/adapter/outbound/socks5.go
+@@ -252,7 +252,7 @@ func (uc *socksPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+ 	if e != nil {
+ 		return 0, nil, e
+ 	}
+-	addr, payload, err := socks5.DecodeUDPPacket(b)
++	addr, payload, err := socks5.DecodeUDPPacket(b[:n])
+ 	if err != nil {
+ 		return 0, nil, err
+ 	}
+@@ -262,9 +262,9 @@ func (uc *socksPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
+ 		return 0, nil, errors.New("parse udp addr error")
+ 	}
+ 
+-	// due to DecodeUDPPacket is mutable, record addr length
++	// Copy only the decoded payload from the received datagram (b[:n]).
+ 	copy(b, payload)
+-	return n - len(addr) - 3, udpAddr, nil
++	return len(payload), udpAddr, nil
+ }
+ 
+ func (uc *socksPacketConn) Close() error {
+diff --git a/adapter/outbound/socks5_udp_test.go b/adapter/outbound/socks5_udp_test.go
+new file mode 100644
+index 0000000..b8fd5da
+--- /dev/null
++++ b/adapter/outbound/socks5_udp_test.go
+@@ -0,0 +1,76 @@
++package outbound
++
++import (
++	"bytes"
++	"net"
++	"testing"
++)
++
++type dirtyPacketConn struct {
++	net.PacketConn
++	packet []byte
++}
++
++func (c *dirtyPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
++	n := copy(p, c.packet)
++	return n, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1080}, nil
++}
++
++func (c *dirtyPacketConn) Close() error { return nil }
++
++func TestSocksPacketConnReadFromBounds(t *testing.T) {
++	t.Run("truncated packet over dirty buffer returns error instead of negative length", func(t *testing.T) {
++		// Buffer holds stale SOCKS5 header bytes beyond the 4-byte datagram read.
++		buf := make([]byte, 64)
++		copy(buf, []byte{0x00, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x35, 's', 't', 'a', 'l', 'e'})
++
++		pc := &socksPacketConn{
++			PacketConn: &dirtyPacketConn{packet: []byte{0x00, 0x00, 0x00, 0x01}},
++		}
++		n, addr, err := pc.ReadFrom(buf)
++		if err == nil {
++			t.Fatalf("expected error on truncated SOCKS5 UDP packet, got n=%d addr=%v", n, addr)
++		}
++	})
++
++	t.Run("zero-payload packet does not copy stale trailing bytes", func(t *testing.T) {
++		buf := bytes.Repeat([]byte{'S'}, 64)
++		wire := []byte{0x00, 0x00, 0x00, 0x01, 1, 2, 3, 4, 0x01, 0xbb}
++
++		pc := &socksPacketConn{
++			PacketConn: &dirtyPacketConn{packet: wire},
++		}
++		n, addr, err := pc.ReadFrom(buf)
++		if err != nil {
++			t.Fatalf("unexpected error: %v", err)
++		}
++		if n != 0 {
++			t.Fatalf("got payload len %d, want 0", n)
++		}
++		if addr.String() != "1.2.3.4:443" {
++			t.Fatalf("got addr %q, want 1.2.3.4:443", addr.String())
++		}
++		if buf[0] == 'S' {
++			t.Fatalf("copied stale trailing buffer bytes into buf[0]")
++		}
++	})
++
++	t.Run("valid packet copies only received payload", func(t *testing.T) {
++		buf := bytes.Repeat([]byte{'X'}, 64)
++		wire := []byte{0x00, 0x00, 0x00, 0x01, 1, 2, 3, 4, 0x01, 0xbb, 'o', 'k'}
++
++		pc := &socksPacketConn{
++			PacketConn: &dirtyPacketConn{packet: wire},
++		}
++		n, addr, err := pc.ReadFrom(buf)
++		if err != nil {
++			t.Fatalf("unexpected error: %v", err)
++		}
++		if n != 2 || string(buf[:n]) != "ok" {
++			t.Fatalf("got payload (%d, %q), want (2, \"ok\")", n, buf[:n])
++		}
++		if addr.String() != "1.2.3.4:443" {
++			t.Fatalf("got addr %q, want 1.2.3.4:443", addr.String())
++		}
++	})
++}

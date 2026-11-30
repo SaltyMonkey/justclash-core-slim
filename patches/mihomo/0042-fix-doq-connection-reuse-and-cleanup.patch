@@ -1,0 +1,629 @@
+Synchronize DoQ connection setup, reopening, and cleanup.
+
+Coalesce concurrent cold dials. Track the connection that supplied each
+stream so errors on retired connections cannot evict their replacement
+or reset its QUIC configuration. Preserve explicit connection resets
+and retry eligible exchanges on the current connection.
+
+diff --git a/dns/doq.go b/dns/doq.go
+index 5ff96a3..c22704a 100644
+--- a/dns/doq.go
++++ b/dns/doq.go
+@@ -63,6 +63,7 @@ type dnsOverQUIC struct {
+ 	dialer         *dnsDialer
+ 	skipCertVerify bool
+ 	nameCertVerify string
++	openConn       func(context.Context) (*quic.Conn, error)
+ }
+ 
+ // type check
+@@ -120,19 +121,9 @@ func (doq *dnsOverQUIC) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.M
+ 	for i := 0; hasConnection && doq.shouldRetry(err) && ctx.Err() == nil && i < 2; i++ {
+ 		log.Debugln("re-creating the QUIC connection and retrying due to %v", err)
+ 
+-		// Close the active connection to make sure we'll try to re-connect.
+-		doq.closeConnWithError(err)
+-
+-		// Retry sending the request.
+ 		msg, err = doq.exchangeQUIC(ctx, m)
+ 	}
+ 
+-	if err != nil {
+-		// If we're unable to exchange messages, make sure the connection is
+-		// closed and signal about an internal error.
+-		doq.closeConnWithError(err)
+-	}
+-
+ 	return msg, err
+ }
+ 
+@@ -145,13 +136,16 @@ func (doq *dnsOverQUIC) Close() (err error) {
+ 
+ 	if doq.conn != nil {
+ 		err = doq.conn.CloseWithError(QUICCodeNoError, "")
++		doq.conn = nil
+ 	}
+ 
+ 	return err
+ }
+ 
+ func (doq *dnsOverQUIC) ResetConnection() {
+-	doq.closeConnWithError(nil)
++	doq.connMu.Lock()
++	defer doq.connMu.Unlock()
++	doq.closeConnLocked(nil)
+ }
+ 
+ // exchangeQUIC attempts to open a QUIC connection, send the DNS message
+@@ -172,14 +166,14 @@ func (doq *dnsOverQUIC) exchangeQUIC(ctx context.Context, msg *D.Msg) (resp *D.M
+ 	}
+ 	binary.BigEndian.PutUint16(buf, uint16(len(b)))
+ 
+-	var conn *quic.Conn
+-	conn, err = doq.getConnection(ctx, true)
+-	if err != nil {
+-		return nil, err
++	stream, owner, err := doq.openStream(ctx)
++	if owner != nil {
++		defer func() {
++			if err != nil {
++				doq.closeFailedConnection(owner, err)
++			}
++		}()
+ 	}
+-
+-	var stream *quic.Stream
+-	stream, err = doq.openStream(ctx, conn)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -238,31 +232,7 @@ func (doq *dnsOverQUIC) shouldRetry(err error) (ok bool) {
+ // connection.  If it is false, we will forcibly create a new connection and
+ // close the existing one if needed.
+ func (doq *dnsOverQUIC) getConnection(ctx context.Context, useCached bool) (*quic.Conn, error) {
+-	var conn *quic.Conn
+-	doq.connMu.RLock()
+-	conn = doq.conn
+-	if conn != nil && useCached {
+-		doq.connMu.RUnlock()
+-
+-		return conn, nil
+-	}
+-	if conn != nil {
+-		// we're recreating the connection, let's create a new one.
+-		_ = conn.CloseWithError(QUICCodeNoError, "")
+-	}
+-	doq.connMu.RUnlock()
+-
+-	doq.connMu.Lock()
+-	defer doq.connMu.Unlock()
+-
+-	var err error
+-	conn, err = doq.openConnection(ctx)
+-	if err != nil {
+-		return nil, err
+-	}
+-	doq.conn = conn
+-
+-	return conn, nil
++	return doq.getOrReopenConnection(ctx, useCached)
+ }
+ 
+ // hasConnection returns true if there's an active QUIC connection.
+@@ -292,24 +262,30 @@ func (doq *dnsOverQUIC) resetQUICConfig() {
+ 	doq.quicConfig.TokenStore = newQUICTokenStore()
+ }
+ 
+-// openStream opens a new QUIC stream for the specified connection.
+-func (doq *dnsOverQUIC) openStream(ctx context.Context, conn *quic.Conn) (*quic.Stream, error) {
++// openStream returns the stream and the connection used for its last open attempt.
++func (doq *dnsOverQUIC) openStream(ctx context.Context) (*quic.Stream, *quic.Conn, error) {
++	conn, err := doq.getConnection(ctx, true)
++	if err != nil {
++		return nil, nil, err
++	}
++
+ 	ctx, cancel := context.WithCancel(ctx)
+ 	defer cancel()
+ 
+ 	stream, err := conn.OpenStreamSync(ctx)
+ 	if err == nil {
+-		return stream, nil
++		return stream, conn, nil
+ 	}
+ 
+ 	// We can get here if the old QUIC connection is not valid anymore.  We
+ 	// should try to re-create the connection again in this case.
+-	newConn, err := doq.getConnection(ctx, false)
++	newConn, err := doq.reopenConnection(ctx, conn, false)
+ 	if err != nil {
+-		return nil, err
++		return nil, nil, err
+ 	}
+ 	// Open a new stream.
+-	return newConn.OpenStreamSync(ctx)
++	stream, err = newConn.OpenStreamSync(ctx)
++	return stream, newConn, err
+ }
+ 
+ // openConnection opens a new QUIC connection.
+@@ -371,13 +347,16 @@ func (doq *dnsOverQUIC) openConnection(ctx context.Context) (quicConn *quic.Conn
+ 	return quicConn, nil
+ }
+ 
+-// closeConnWithError closes the active connection with error to make sure that
+-// new queries were processed in another connection.  We can do that in the case
+-// of a fatal error.
+-func (doq *dnsOverQUIC) closeConnWithError(err error) {
++// Only the exchange that used the current connection may retire it on error.
++func (doq *dnsOverQUIC) closeFailedConnection(owner *quic.Conn, err error) {
+ 	doq.connMu.Lock()
+ 	defer doq.connMu.Unlock()
++	if doq.conn == owner {
++		doq.closeConnLocked(err)
++	}
++}
+ 
++func (doq *dnsOverQUIC) closeConnLocked(err error) {
+ 	if doq.conn == nil {
+ 		// Do nothing, there's no active conn anyways.
+ 		return
+diff --git a/dns/doq_conn.go b/dns/doq_conn.go
+new file mode 100644
+index 0000000..10b0887
+--- /dev/null
++++ b/dns/doq_conn.go
+@@ -0,0 +1,49 @@
++package dns
++
++import (
++	"context"
++
++	"github.com/metacubex/quic-go"
++)
++
++func (doq *dnsOverQUIC) dialConnection(ctx context.Context) (*quic.Conn, error) {
++	if doq.openConn != nil {
++		return doq.openConn(ctx)
++	}
++	return doq.openConnection(ctx)
++}
++
++func (doq *dnsOverQUIC) getOrReopenConnection(ctx context.Context, useCached bool) (*quic.Conn, error) {
++	if useCached {
++		doq.connMu.RLock()
++		conn := doq.conn
++		doq.connMu.RUnlock()
++		if conn != nil {
++			return conn, nil
++		}
++		return doq.reopenConnection(ctx, nil, true)
++	}
++	return doq.reopenConnection(ctx, nil, false)
++}
++
++func (doq *dnsOverQUIC) reopenConnection(ctx context.Context, staleConn *quic.Conn, useCached bool) (*quic.Conn, error) {
++	doq.connMu.Lock()
++	defer doq.connMu.Unlock()
++
++	if doq.conn != nil {
++		// Reuse a connection opened or replaced by another goroutine while waiting for connMu.
++		if useCached || (staleConn != nil && doq.conn != staleConn) {
++			return doq.conn, nil
++		}
++		_ = doq.conn.CloseWithError(QUICCodeNoError, "")
++		doq.conn = nil
++	}
++
++	conn, err := doq.dialConnection(ctx)
++	if err != nil {
++		return nil, err
++	}
++	doq.conn = conn
++
++	return conn, nil
++}
+diff --git a/dns/doq_test.go b/dns/doq_test.go
+new file mode 100644
+index 0000000..21e78d3
+--- /dev/null
++++ b/dns/doq_test.go
+@@ -0,0 +1,398 @@
++package dns
++
++import (
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/x509"
++	"encoding/binary"
++	"errors"
++	D "github.com/miekg/dns"
++	"io"
++	"math/big"
++	"net"
++	"os"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/quic-go"
++	"github.com/metacubex/tls"
++)
++
++type memDatagram struct {
++	data []byte
++	from net.Addr
++}
++
++type memPacketConn struct {
++	localAddr net.Addr
++	peer      *memPacketConn
++	rx        chan memDatagram
++	closeOnce sync.Once
++	closed    chan struct{}
++
++	mu         sync.Mutex
++	deadline   time.Time
++	deadlineCh chan struct{}
++}
++
++func newMemPacketPair() (*memPacketConn, *memPacketConn) {
++	a := &memPacketConn{
++		localAddr:  &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 10001},
++		rx:         make(chan memDatagram, 64),
++		closed:     make(chan struct{}),
++		deadlineCh: make(chan struct{}),
++	}
++	b := &memPacketConn{
++		localAddr:  &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 10002},
++		rx:         make(chan memDatagram, 64),
++		closed:     make(chan struct{}),
++		deadlineCh: make(chan struct{}),
++	}
++	a.peer = b
++	b.peer = a
++	return a, b
++}
++
++func (c *memPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
++	for {
++		c.mu.Lock()
++		dl := c.deadline
++		dlCh := c.deadlineCh
++		c.mu.Unlock()
++
++		var timerCh <-chan time.Time
++		if !dl.IsZero() {
++			d := time.Until(dl)
++			if d <= 0 {
++				return 0, nil, os.ErrDeadlineExceeded
++			}
++			timer := time.NewTimer(d)
++			timerCh = timer.C
++			defer timer.Stop()
++		}
++
++		select {
++		case <-c.closed:
++			return 0, nil, net.ErrClosed
++		case <-dlCh:
++			continue
++		case <-timerCh:
++			return 0, nil, os.ErrDeadlineExceeded
++		case pkt := <-c.rx:
++			n := copy(p, pkt.data)
++			return n, pkt.from, nil
++		}
++	}
++}
++
++func (c *memPacketConn) WriteTo(p []byte, _ net.Addr) (int, error) {
++	select {
++	case <-c.closed:
++		return 0, net.ErrClosed
++	default:
++	}
++	pkt := memDatagram{data: append([]byte(nil), p...), from: c.localAddr}
++	select {
++	case c.peer.rx <- pkt:
++	case <-c.peer.closed:
++	default:
++	}
++	return len(p), nil
++}
++
++func (c *memPacketConn) Close() error {
++	c.closeOnce.Do(func() { close(c.closed) })
++	return nil
++}
++
++func (c *memPacketConn) LocalAddr() net.Addr { return c.localAddr }
++func (c *memPacketConn) SetDeadline(t time.Time) error {
++	return c.SetReadDeadline(t)
++}
++func (c *memPacketConn) SetReadDeadline(t time.Time) error {
++	c.mu.Lock()
++	c.deadline = t
++	close(c.deadlineCh)
++	c.deadlineCh = make(chan struct{})
++	c.mu.Unlock()
++	return nil
++}
++func (c *memPacketConn) SetWriteDeadline(time.Time) error { return nil }
++
++func testInMemoryQUICPair(t *testing.T) (*quic.Conn, *quic.Conn, func()) {
++	t.Helper()
++	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	tmpl := &x509.Certificate{
++		SerialNumber: big.NewInt(1),
++		NotBefore:    time.Now().Add(-time.Hour),
++		NotAfter:     time.Now().Add(time.Hour),
++		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
++	}
++	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
++	if err != nil {
++		t.Fatal(err)
++	}
++	serverTLS := &tls.Config{
++		Certificates: []tls.Certificate{{
++			Certificate: [][]byte{der},
++			PrivateKey:  priv,
++		}},
++		NextProtos: []string{NextProtoDQ},
++	}
++
++	serverPC, clientPC := newMemPacketPair()
++	serverTr := &quic.Transport{Conn: serverPC}
++	clientTr := &quic.Transport{Conn: clientPC}
++
++	ln, err := serverTr.Listen(serverTLS, nil)
++	if err != nil {
++		_ = serverPC.Close()
++		_ = clientPC.Close()
++		t.Fatal(err)
++	}
++
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++
++	clientTLS := &tls.Config{
++		InsecureSkipVerify: true,
++		NextProtos:         []string{NextProtoDQ},
++	}
++	conn, err := clientTr.Dial(ctx, serverPC.LocalAddr(), clientTLS, nil)
++	var server *quic.Conn
++	if err == nil {
++		server, err = ln.Accept(ctx)
++	}
++	if err != nil {
++		_ = clientPC.Close()
++		_ = serverPC.Close()
++		_ = ln.Close()
++		_ = clientTr.Close()
++		_ = serverTr.Close()
++		t.Fatal(err)
++	}
++	return conn, server, func() {
++		_ = server.CloseWithError(0, "")
++		_ = conn.CloseWithError(0, "")
++		_ = clientPC.Close()
++		_ = serverPC.Close()
++		_ = ln.Close()
++		_ = clientTr.Close()
++		_ = serverTr.Close()
++	}
++}
++
++func TestDoQGetConnectionSingleflight(t *testing.T) {
++	conn, _, cleanup := testInMemoryQUICPair(t)
++	defer cleanup()
++
++	var dials atomic.Int32
++	gate := make(chan struct{})
++	firstEntered := make(chan struct{})
++
++	doq := &dnsOverQUIC{
++		addr: "127.0.0.1:853",
++		openConn: func(context.Context) (*quic.Conn, error) {
++			if dials.Add(1) == 1 {
++				close(firstEntered)
++			}
++			<-gate
++			return conn, nil
++		},
++	}
++
++	const workers = 8
++	var wg sync.WaitGroup
++	results := make([]*quic.Conn, workers)
++	errs := make([]error, workers)
++	for i := 0; i < workers; i++ {
++		wg.Add(1)
++		go func(idx int) {
++			defer wg.Done()
++			results[idx], errs[idx] = doq.getConnection(context.Background(), true)
++		}(i)
++	}
++
++	<-firstEntered
++	time.Sleep(20 * time.Millisecond)
++	close(gate)
++	wg.Wait()
++
++	if got := dials.Load(); got != 1 {
++		t.Fatalf("openConn called %d times, want 1", got)
++	}
++	for i := 0; i < workers; i++ {
++		if errs[i] != nil || results[i] != conn {
++			t.Fatalf("worker %d got (%p, %v), want (%p, nil)", i, results[i], errs[i], conn)
++		}
++	}
++}
++
++func TestDoQReopenClearsFailedConnAndSkipsDuplicateReopen(t *testing.T) {
++	conn1, _, cleanup1 := testInMemoryQUICPair(t)
++	defer cleanup1()
++	conn2, _, cleanup2 := testInMemoryQUICPair(t)
++	defer cleanup2()
++
++	var dials atomic.Int32
++	doq := &dnsOverQUIC{
++		addr: "127.0.0.1:853",
++		conn: conn1,
++		openConn: func(context.Context) (*quic.Conn, error) {
++			dials.Add(1)
++			return conn2, nil
++		},
++	}
++
++	got1, err := doq.reopenConnection(context.Background(), conn1, false)
++	if err != nil || got1 != conn2 {
++		t.Fatalf("first reopen got (%p, %v), want (%p, nil)", got1, err, conn2)
++	}
++	// A stale caller that still held conn1 must reuse conn2 instead of closing it.
++	got2, err := doq.reopenConnection(context.Background(), conn1, false)
++	if err != nil || got2 != conn2 {
++		t.Fatalf("stale reopen got (%p, %v), want (%p, nil)", got2, err, conn2)
++	}
++	if dials.Load() != 1 {
++		t.Fatalf("openConn called %d times, want 1", dials.Load())
++	}
++	if conn2.Context().Err() != nil {
++		t.Fatal("fresh conn2 was closed unexpectedly")
++	}
++
++	// If reopening fails, the closed connection must not stay cached.
++	dialErr := errors.New("dial failed")
++	doq.openConn = func(context.Context) (*quic.Conn, error) {
++		return nil, dialErr
++	}
++	if got, err := doq.getConnection(context.Background(), false); !errors.Is(err, dialErr) || got != nil {
++		t.Fatalf("failed reopen got (%p, %v), want (nil, %v)", got, err, dialErr)
++	}
++	if doq.hasConnection() {
++		t.Fatal("closed connection remained cached after reopen failure")
++	}
++
++	// Close must also clear doq.conn.
++	conn3, _, cleanup3 := testInMemoryQUICPair(t)
++	defer cleanup3()
++	doq.connMu.Lock()
++	doq.conn = conn3
++	doq.connMu.Unlock()
++	if err := doq.Close(); err != nil {
++		t.Fatalf("Close returned error: %v", err)
++	}
++	if doq.hasConnection() {
++		t.Fatal("Close left non-nil connection")
++	}
++}
++
++func TestDoQLateExchangeKeepsReplacement(t *testing.T) {
++	for _, mode := range []string{"retry", "terminal"} {
++		t.Run(mode, func(t *testing.T) {
++			old, oldPeer, closeOld := testInMemoryQUICPair(t)
++			defer closeOld()
++			fresh, freshPeer, closeFresh := testInMemoryQUICPair(t)
++			defer closeFresh()
++			d := &dnsOverQUIC{conn: old}
++			opened := false
++			d.openConn = func(context.Context) (*quic.Conn, error) {
++				if opened {
++					return nil, errors.New("unexpected extra dial")
++				}
++				opened = true
++				return fresh, nil
++			}
++			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
++			defer cancel()
++			done := make(chan error, 1)
++			go func() { _, err := d.ExchangeContext(ctx, new(D.Msg)); done <- err }()
++			stream, err := oldPeer.AcceptStream(ctx)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if _, err = io.Copy(io.Discard, stream); err != nil {
++				t.Fatal(err)
++			}
++			if mode == "retry" {
++				if _, err = d.reopenConnection(ctx, old, false); err != nil {
++					t.Fatal(err)
++				}
++				retry, err := freshPeer.AcceptStream(ctx)
++				if err != nil {
++					t.Fatalf("retry could not use replacement: %v", err)
++				}
++				// Echo the framed message as a response to the retried query.
++				frame, err := io.ReadAll(retry)
++				if err != nil {
++					t.Fatal(err)
++				}
++				if len(frame) < 14 || int(binary.BigEndian.Uint16(frame)) != len(frame)-2 {
++					t.Fatal("invalid query frame")
++				}
++				frame[4] |= 0x80
++				if _, err = retry.Write(frame); err != nil {
++					t.Fatal(err)
++				}
++				if err = retry.Close(); err != nil {
++					t.Fatal(err)
++				}
++			} else {
++				// Hold the cache lock until the old stream has failed and the
++				// replacement is installed, so its cleanup observes the handoff.
++				d.connMu.Lock()
++				stream.CancelWrite(1)
++				d.conn = fresh
++				d.connMu.Unlock()
++			}
++			select {
++			case err := <-done:
++				if (err == nil) != (mode == "retry") {
++					t.Fatalf("unexpected exchange result: %v", err)
++				}
++			case <-ctx.Done():
++				t.Fatal(ctx.Err())
++			}
++			if d.conn != fresh || fresh.Context().Err() != nil {
++				t.Fatal("old exchange closed replacement")
++			}
++		})
++	}
++}
++
++func TestDoQFailureClosesReopenedStreamOwner(t *testing.T) {
++	old, _, closeOld := testInMemoryQUICPair(t)
++	defer closeOld()
++	if err := old.CloseWithError(0, ""); err != nil {
++		t.Fatal(err)
++	}
++	fresh, peer, closeFresh := testInMemoryQUICPair(t)
++	defer closeFresh()
++	d := &dnsOverQUIC{conn: old, openConn: func(context.Context) (*quic.Conn, error) { return fresh, nil }}
++	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
++	defer cancel()
++	done := make(chan error, 1)
++	go func() { _, err := d.ExchangeContext(ctx, new(D.Msg)); done <- err }()
++	stream, err := peer.AcceptStream(ctx)
++	if err != nil {
++		t.Fatal(err)
++	}
++	stream.CancelWrite(1)
++	select {
++	case err := <-done:
++		if err == nil {
++			t.Fatal("expected stream failure")
++		}
++	case <-ctx.Done():
++		t.Fatal(ctx.Err())
++	}
++	if d.conn != nil || fresh.Context().Err() == nil {
++		t.Fatal("failed replacement remained active")
++	}
++}

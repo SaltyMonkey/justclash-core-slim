@@ -1,0 +1,248 @@
+Keep connections closed before any data arrives out of the sniffer skip list.
+
+Do not record initial Peek(1) io.EOF or net.ErrClosed failures before any
+bytes arrive into Dispatcher.skipList, preventing speculative pre-connect
+closes from disabling SNI sniffing for shared IP:443 destinations for 600s.
+Keep caching initial timeouts, other read errors, and follow-up failures
+after partial data, and add regression tests in component/sniffer/skip_list_test.go.
+
+Addresses https://github.com/MetaCubeX/mihomo/issues/3527.
+diff --git a/component/sniffer/dispatcher.go b/component/sniffer/dispatcher.go
+index 42223d0..abba7a9 100644
+--- a/component/sniffer/dispatcher.go
++++ b/component/sniffer/dispatcher.go
+@@ -3,6 +3,8 @@ package sniffer
+ import (
+ 	"bufio"
+ 	"errors"
++	"io"
++	"net"
+ 	"net/netip"
+ 	"time"
+ 
+@@ -21,6 +23,18 @@ var (
+ 	ErrNoClue               = errors.New("not enough information for making a decision")
+ )
+ 
++type errInitialPreconnectClose struct {
++	err error
++}
++
++func (e *errInitialPreconnectClose) Error() string { return e.err.Error() }
++func (e *errInitialPreconnectClose) Unwrap() error { return e.err }
++
++func isInitialPreconnectClose(err error) bool {
++	var pre *errInitialPreconnectClose
++	return errors.As(err, &pre)
++}
++
+ // maxSniffBufferSize bounds the per-connection read-ahead memory used by TCP
+ // sniffing. 64 KiB covers the HTTP/2 preface and several default-sized frames
+ // while keeping lengths read from untrusted protocol headers bounded.
+@@ -148,7 +162,7 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool
+ 
+ 		host, config, err := sd.sniffDomain(conn, metadata)
+ 		if err != nil {
+-			if !forceSniffer {
++			if !forceSniffer && !isInitialPreconnectClose(err) {
+ 				sd.cacheSniffFailed(metadata)
+ 			}
+ 			if log.DebugEnabled() {
+@@ -241,6 +255,9 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
+ 		if log.DebugEnabled() {
+ 			log.Debugln("[Sniffer] [%s] the data length not enough, error: %v", metadata.DstIP, err)
+ 		}
++		if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
++			return "", SnifferConfig{}, &errInitialPreconnectClose{err: err}
++		}
+ 		return "", SnifferConfig{}, err
+ 	}
+ 
+diff --git a/component/sniffer/skip_list_test.go b/component/sniffer/skip_list_test.go
+new file mode 100644
+index 0000000..3062c87
+--- /dev/null
++++ b/component/sniffer/skip_list_test.go
+@@ -0,0 +1,182 @@
++package sniffer
++
++import (
++	"fmt"
++	"io"
++	"net"
++	"net/netip"
++	"os"
++	"testing"
++
++	N "github.com/metacubex/mihomo/common/net"
++	C "github.com/metacubex/mihomo/constant"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestTCPSniffZeroBytePreconnectDoesNotPoisonSkipList(t *testing.T) {
++	calls := 0
++	snifferStub := &stubSniffer{reply: func(data []byte) (string, error) {
++		calls++
++		return "cdn.example.com", nil
++	}}
++
++	sd, err := NewDispatcher(&Config{
++		Enable:      true,
++		ParsePureIp: true,
++	})
++	require.NoError(t, err)
++	sd.sniffers = []configuredSniffer{{
++		Sniffer: snifferStub,
++		config:  SnifferConfig{OverrideDest: true},
++	}}
++
++	sharedDst := netip.MustParseAddr("192.0.2.10")
++	errs := []error{
++		nil, // chunkedConn yields io.EOF when chunks are empty and readErr is nil
++		io.EOF,
++		fmt.Errorf("wrapped: %w", io.EOF),
++		net.ErrClosed,
++		&net.OpError{Op: "read", Net: "tcp", Err: net.ErrClosed},
++	}
++
++	for i := 0; i < 10; i++ {
++		raw := &chunkedConn{t: t, readErr: errs[i%len(errs)]}
++		t.Cleanup(raw.stopTimer)
++
++		md := &C.Metadata{
++			NetWork: C.TCP,
++			DstIP:   sharedDst,
++			DstPort: 443,
++		}
++		assert.False(t, sd.TCPSniff(N.NewBufferedConn(raw), md))
++		assert.False(t, raw.closed)
++		assert.True(t, raw.deadline.IsZero())
++	}
++
++	assert.Equal(t, 0, calls)
++	_, cached := sd.skipList.Get(netip.AddrPortFrom(sharedDst, 443))
++	assert.False(t, cached, "zero-byte preconnect closes must not populate skipList")
++
++	// Subsequent TLS/data connection to the same shared IP:443 must still be sniffed.
++	raw := &chunkedConn{t: t, chunks: [][]byte{[]byte("clienthello")}}
++	t.Cleanup(raw.stopTimer)
++	md := &C.Metadata{
++		NetWork: C.TCP,
++		DstIP:   sharedDst,
++		DstPort: 443,
++	}
++	assert.True(t, sd.TCPSniff(N.NewBufferedConn(raw), md))
++	assert.Equal(t, 1, calls)
++	assert.Equal(t, "cdn.example.com", md.SniffHost)
++	assert.Equal(t, "cdn.example.com", md.Host)
++	assert.False(t, md.DstIP.IsValid())
++}
++
++func TestTCPSniffTimeoutsAndTruncatedReadsStillPopulateSkipList(t *testing.T) {
++	t.Run("server-first zero-byte timeouts reach skipList threshold", func(t *testing.T) {
++		calls := 0
++		snifferStub := &stubSniffer{reply: func([]byte) (string, error) {
++			calls++
++			return "ssh.example.com", nil
++		}}
++
++		sd, err := NewDispatcher(&Config{Enable: true, ParsePureIp: true})
++		require.NoError(t, err)
++		sd.sniffers = []configuredSniffer{{
++			Sniffer: snifferStub,
++			config:  SnifferConfig{OverrideDest: true},
++		}}
++
++		target := netip.MustParseAddr("192.0.2.20")
++		for i := 0; i < 6; i++ {
++			raw := &chunkedConn{
++				t:       t,
++				readErr: &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded},
++			}
++			t.Cleanup(raw.stopTimer)
++			md := &C.Metadata{NetWork: C.TCP, DstIP: target, DstPort: 22}
++			assert.False(t, sd.TCPSniff(N.NewBufferedConn(raw), md))
++		}
++
++		count, cached := sd.skipList.Get(netip.AddrPortFrom(target, 22))
++		assert.True(t, cached)
++		assert.Equal(t, uint8(6), count)
++
++		// The 7th connection must be skipped before reading or calling the sniffer.
++		raw := &chunkedConn{t: t, chunks: [][]byte{[]byte("data")}}
++		t.Cleanup(raw.stopTimer)
++		md := &C.Metadata{NetWork: C.TCP, DstIP: target, DstPort: 22}
++		assert.False(t, sd.TCPSniff(N.NewBufferedConn(raw), md))
++		assert.Equal(t, 0, calls)
++		assert.Len(t, raw.chunks, 1)
++	})
++
++	t.Run("follow-up EOF after partial data still counts toward skipList", func(t *testing.T) {
++		waiting := &stubSniffer{reply: func(data []byte) (string, error) {
++			return "", needAtLeast(len(data) + 5)
++		}}
++
++		sd, err := NewDispatcher(&Config{Enable: true, ParsePureIp: true})
++		require.NoError(t, err)
++		sd.sniffers = []configuredSniffer{{Sniffer: waiting}}
++
++		target := netip.MustParseAddr("192.0.2.21")
++		for i := 0; i < 6; i++ {
++			raw := &chunkedConn{t: t, chunks: [][]byte{[]byte("partial")}}
++			t.Cleanup(raw.stopTimer)
++			md := &C.Metadata{NetWork: C.TCP, DstIP: target, DstPort: 8443}
++			assert.False(t, sd.TCPSniff(N.NewBufferedConn(raw), md))
++		}
++
++		count, cached := sd.skipList.Get(netip.AddrPortFrom(target, 8443))
++		assert.True(t, cached)
++		assert.Equal(t, uint8(6), count)
++	})
++}
++
++func TestTCPSniffForceDnsMappingSurvivesZeroBytePreconnects(t *testing.T) {
++	snifferStub := &stubSniffer{reply: func([]byte) (string, error) {
++		return "actual.example.com", nil
++	}}
++
++	sd, err := NewDispatcher(&Config{
++		Enable:          true,
++		ForceDnsMapping: true,
++		ParsePureIp:     false,
++	})
++	require.NoError(t, err)
++	sd.sniffers = []configuredSniffer{{
++		Sniffer: snifferStub,
++		config:  SnifferConfig{OverrideDest: true},
++	}}
++
++	sharedDst := netip.MustParseAddr("192.0.2.30")
++	for i := 0; i < 6; i++ {
++		raw := &chunkedConn{t: t}
++		t.Cleanup(raw.stopTimer)
++		md := &C.Metadata{
++			NetWork: C.TCP,
++			Host:    "cached-a.example.com",
++			DNSMode: C.DNSMapping,
++			DstIP:   sharedDst,
++			DstPort: 443,
++		}
++		assert.False(t, sd.TCPSniff(N.NewBufferedConn(raw), md))
++	}
++
++	raw := &chunkedConn{t: t, chunks: [][]byte{[]byte("clienthello")}}
++	t.Cleanup(raw.stopTimer)
++	md := &C.Metadata{
++		NetWork: C.TCP,
++		Host:    "cached-a.example.com",
++		DNSMode: C.DNSMapping,
++		DstIP:   sharedDst,
++		DstPort: 443,
++	}
++	assert.True(t, sd.TCPSniff(N.NewBufferedConn(raw), md))
++	assert.Equal(t, "actual.example.com", md.Host)
++	assert.Equal(t, "actual.example.com", md.SniffHost)
++	assert.Equal(t, C.DNSNormal, md.DNSMode)
++}

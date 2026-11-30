@@ -1,0 +1,158 @@
+Reject non-2xx HTTP responses in initial geodata downloads.
+
+Check for HTTP 2xx status codes in downloadToPath before creating or
+writing the target file so failed responses do not leave HTML error
+pages on disk.
+
+diff --git a/component/geodata/init.go b/component/geodata/init.go
+index 7b87844..d80f685 100644
+--- a/component/geodata/init.go
++++ b/component/geodata/init.go
+@@ -2,6 +2,7 @@ package geodata
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"os"
+@@ -77,6 +78,10 @@ func downloadToPath(url string, path string) (err error) {
+ 	}
+ 	defer resp.Body.Close()
+ 
++	if resp.StatusCode < 200 || resp.StatusCode > 299 {
++		return errors.New(resp.Status)
++	}
++
+ 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o644)
+ 	if err != nil {
+ 		return err
+diff --git a/component/geodata/init_test.go b/component/geodata/init_test.go
+new file mode 100644
+index 0000000..47de2a5
+--- /dev/null
++++ b/component/geodata/init_test.go
+@@ -0,0 +1,123 @@
++package geodata
++
++import (
++	"bytes"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++
++	"github.com/metacubex/mihomo/component/geodata/router"
++	C "github.com/metacubex/mihomo/constant"
++
++	"google.golang.org/protobuf/proto"
++)
++
++func TestDownloadToPathChecksHTTPStatus(t *testing.T) {
++	t.Run("rejects non-2xx responses without touching target file", func(t *testing.T) {
++		for _, status := range []int{http.StatusNotFound, http.StatusBadGateway, http.StatusTooManyRequests} {
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++				w.WriteHeader(status)
++				_, _ = w.Write([]byte("<html>error page</html>"))
++			}))
++			t.Cleanup(srv.Close)
++
++			dir := t.TempDir()
++			missing := filepath.Join(dir, "missing.dat")
++			err := downloadToPath(srv.URL, missing)
++			want := fmt.Sprintf("%d %s", status, http.StatusText(status))
++			if err == nil || !strings.Contains(err.Error(), want) {
++				t.Fatalf("status %d err = %v, want %q", status, err, want)
++			}
++			if _, statErr := os.Stat(missing); !os.IsNotExist(statErr) {
++				t.Fatalf("error response created %s: %v", missing, statErr)
++			}
++
++			existing := filepath.Join(dir, "existing.dat")
++			if err := os.WriteFile(existing, []byte("keep"), 0o644); err != nil {
++				t.Fatal(err)
++			}
++			if err := downloadToPath(srv.URL, existing); err == nil {
++				t.Fatal("expected HTTP error on existing file")
++			}
++			got, err := os.ReadFile(existing)
++			if err != nil || string(got) != "keep" {
++				t.Fatalf("existing file overwritten: (%q, %v)", got, err)
++			}
++		}
++	})
++
++	t.Run("writes valid body on 200 OK", func(t *testing.T) {
++		payload := []byte("valid-geodata-bytes")
++		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++			w.WriteHeader(http.StatusOK)
++			_, _ = w.Write(payload)
++		}))
++		t.Cleanup(srv.Close)
++
++		target := filepath.Join(t.TempDir(), "GeoSite.dat")
++		if err := downloadToPath(srv.URL, target); err != nil {
++			t.Fatalf("downloadToPath failed: %v", err)
++		}
++		got, err := os.ReadFile(target)
++		if err != nil || !bytes.Equal(got, payload) {
++			t.Fatalf("saved bytes = (%q, %v), want %q", got, err, payload)
++		}
++	})
++
++	t.Run("InitGeoSite skips writing HTTP error page and succeeds on retry", func(t *testing.T) {
++		prevHome := C.Path.HomeDir()
++		t.Cleanup(func() { C.SetHomeDir(prevHome) })
++		C.SetHomeDir(t.TempDir())
++
++		prevURL := GeoSiteUrl()
++		t.Cleanup(func() { SetGeoSiteUrl(prevURL) })
++
++		prevInit := initGeoSite
++		prevEnabled := geoSiteEnable.Load()
++		t.Cleanup(func() {
++			initGeoSite = prevInit
++			geoSiteEnable.Store(prevEnabled)
++		})
++		initGeoSite = false
++
++		valid, err := proto.Marshal(&router.GeoSiteList{
++			Entry: []*router.GeoSite{{CountryCode: "TEST"}},
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++
++		var step atomic.Int32
++		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++			if step.Add(1) == 1 {
++				w.WriteHeader(http.StatusBadGateway)
++				_, _ = w.Write([]byte("<html>502</html>"))
++				return
++			}
++			w.WriteHeader(http.StatusOK)
++			_, _ = w.Write(valid)
++		}))
++		t.Cleanup(srv.Close)
++		SetGeoSiteUrl(srv.URL)
++
++		if err := InitGeoSite(); err == nil || !strings.Contains(err.Error(), "502 Bad Gateway") {
++			t.Fatalf("first InitGeoSite err = %v, want 502 Bad Gateway", err)
++		}
++		if _, statErr := os.Stat(C.Path.GeoSite()); !os.IsNotExist(statErr) {
++			t.Fatalf("failed download created %s: %v", C.Path.GeoSite(), statErr)
++		}
++
++		if err := InitGeoSite(); err != nil {
++			t.Fatalf("second InitGeoSite failed: %v", err)
++		}
++		got, err := os.ReadFile(C.Path.GeoSite())
++		if err != nil || !bytes.Equal(got, valid) {
++			t.Fatalf("GeoSite.dat = (%x, %v), want %x", got, err, valid)
++		}
++	})
++}

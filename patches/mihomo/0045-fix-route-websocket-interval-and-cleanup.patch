@@ -1,0 +1,411 @@
+Validate controller WebSocket intervals before hijack and close leaked streams.
+
+Extract WebSocket disconnect tracking and interval validation into
+hub/route/websocket_stream.go using stdlib frame header parsing (no extra
+production imports). Reject invalid or overflowing /connections intervals
+before hijacking, close sockets on Flush failure and handler return, and
+exit /connections, /traffic, /memory, and /logs on peer disconnect.
+
+diff --git a/hub/route/common.go b/hub/route/common.go
+index a0b9261..568bffe 100644
+--- a/hub/route/common.go
++++ b/hub/route/common.go
+@@ -123,9 +123,12 @@ func wsUpgrade(r *http.Request, w http.ResponseWriter) (conn net.Conn, rw *bufio
+ 	header.Set("Sec-WebSocket-Accept", N.GetWebSocketSecAccept(nonce))
+ 	header.Write(rw.Writer)
+ 	rw.Writer.WriteString("\r\n")
+-	err = rw.Writer.Flush()
++	if err = rw.Writer.Flush(); err != nil {
++		_ = conn.Close()
++		return nil, nil, err
++	}
+ 
+-	return conn, rw, err
++	return conn, rw, nil
+ }
+ 
+ // wsWriteServerMessage writes message to w, considering that caller represents server side.
+diff --git a/hub/route/connections.go b/hub/route/connections.go
+index 3a311b8..e9b1e5e 100644
+--- a/hub/route/connections.go
++++ b/hub/route/connections.go
+@@ -29,16 +29,11 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
+-	conn, _, err := wsUpgrade(r, w)
+-	if err != nil {
+-		return
+-	}
+-
+ 	intervalStr := r.URL.Query().Get("interval")
+ 	interval := 1000
+ 	if intervalStr != "" {
+ 		t, err := strconv.Atoi(intervalStr)
+-		if err != nil {
++		if err != nil || !isValidConnectionsInterval(t) {
+ 			render.Status(r, http.StatusBadRequest)
+ 			render.JSON(w, r, ErrBadRequest)
+ 			return
+@@ -47,6 +42,12 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
+ 		interval = t
+ 	}
+ 
++	conn, _, err := wsUpgrade(r, w)
++	if err != nil {
++		return
++	}
++	defer conn.Close()
++
+ 	buf := &bytes.Buffer{}
+ 	sendSnapshot := func() error {
+ 		buf.Reset()
+@@ -62,9 +63,10 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
++	disconnect := streamDisconnect(r, conn)
+ 	tick := time.NewTicker(time.Millisecond * time.Duration(interval))
+ 	defer tick.Stop()
+-	for range tick.C {
++	for waitStreamTick(tick.C, disconnect) {
+ 		if err := sendSnapshot(); err != nil {
+ 			break
+ 		}
+diff --git a/hub/route/server.go b/hub/route/server.go
+index 0f64df4..41507d2 100644
+--- a/hub/route/server.go
++++ b/hub/route/server.go
+@@ -368,6 +368,7 @@ func traffic(w http.ResponseWriter, r *http.Request) {
+ 		if err != nil {
+ 			return
+ 		}
++		defer wsConn.Close()
+ 	}
+ 
+ 	if wsConn == nil {
+@@ -375,12 +376,13 @@ func traffic(w http.ResponseWriter, r *http.Request) {
+ 		render.Status(r, http.StatusOK)
+ 	}
+ 
++	disconnect := streamDisconnect(r, wsConn)
+ 	tick := time.NewTicker(time.Second)
+ 	defer tick.Stop()
+ 	t := statistic.DefaultManager
+ 	buf := &bytes.Buffer{}
+ 	var err error
+-	for range tick.C {
++	for waitStreamTick(tick.C, disconnect) {
+ 		buf.Reset()
+ 		up, down := t.Now()
+ 		upTotal, downTotal := t.Total()
+@@ -414,6 +416,7 @@ func memory(w http.ResponseWriter, r *http.Request) {
+ 		if err != nil {
+ 			return
+ 		}
++		defer wsConn.Close()
+ 	}
+ 
+ 	if wsConn == nil {
+@@ -421,12 +424,13 @@ func memory(w http.ResponseWriter, r *http.Request) {
+ 		render.Status(r, http.StatusOK)
+ 	}
+ 
++	disconnect := streamDisconnect(r, wsConn)
+ 	tick := time.NewTicker(time.Second)
+ 	defer tick.Stop()
+ 	t := statistic.DefaultManager
+ 	buf := &bytes.Buffer{}
+ 	var err error
+-	for range tick.C {
++	for waitStreamTick(tick.C, disconnect) {
+ 		buf.Reset()
+ 
+ 		inuse := t.Memory()
+@@ -490,6 +494,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
+ 		if err != nil {
+ 			return
+ 		}
++		defer wsConn.Close()
+ 	}
+ 
+ 	if wsConn == nil {
+@@ -497,6 +502,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
+ 		render.Status(r, http.StatusOK)
+ 	}
+ 
++	disconnect := streamDisconnect(r, wsConn)
+ 	ch := make(chan log.Event, 1024)
+ 	sub := log.SubscribeLevel(level)
+ 	defer log.UnSubscribe(sub)
+@@ -512,7 +518,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
+ 		close(ch)
+ 	}()
+ 
+-	for logM := range ch {
++	for logM, ok := recvStreamEvent(ch, disconnect); ok; logM, ok = recvStreamEvent(ch, disconnect) {
+ 		if logM.LogLevel < level {
+ 			continue
+ 		}
+diff --git a/hub/route/websocket_cleanup_test.go b/hub/route/websocket_cleanup_test.go
+new file mode 100644
+index 0000000..ea3e72b
+--- /dev/null
++++ b/hub/route/websocket_cleanup_test.go
+@@ -0,0 +1,159 @@
++package route
++
++import (
++	"bufio"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"io"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/gobwas/ws"
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptest"
++	"github.com/metacubex/mihomo/tunnel/statistic"
++)
++
++func newRouteWSRequest(t *testing.T, target string) *http.Request {
++	t.Helper()
++	req, err := http.NewRequest(http.MethodGet, target, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	req.Host = "controller-test"
++	req.Header.Set("Upgrade", "websocket")
++	req.Header.Set("Connection", "Upgrade")
++	req.Header.Set("Sec-WebSocket-Version", "13")
++	req.Header.Set("Sec-WebSocket-Key", base64.StdEncoding.EncodeToString(make([]byte, 16)))
++	return req
++}
++
++type failingFlushWriter struct {
++	net.Conn
++}
++
++func (c failingFlushWriter) Write([]byte) (int, error) { return 0, errors.New("flush write failed") }
++
++func TestGetConnectionsRejectsInvalidIntervalBeforeUpgrade(t *testing.T) {
++	for _, interval := range []string{"0", "-1", "abc", "9223372036854775807"} {
++		t.Run(interval, func(t *testing.T) {
++			rec := httptest.NewRecorder()
++			req := newRouteWSRequest(t, "/?interval="+interval)
++			connectionRouter().ServeHTTP(rec, req)
++			if rec.Code != http.StatusBadRequest {
++				t.Fatalf("status = %d, want 400 before upgrade", rec.Code)
++			}
++		})
++	}
++}
++
++func TestGetLogsWebSocketStopsOnIdleDisconnect(t *testing.T) {
++	for _, mode := range []string{"ping_then_close_frame", "eof"} {
++		t.Run(mode, func(t *testing.T) {
++			server, client := net.Pipe()
++			defer client.Close()
++			defer server.Close()
++
++			rec := &memoryHijackRecorder{ResponseRecorder: httptest.NewRecorder(), conn: server}
++			req := newRouteWSRequest(t, "/logs?level=error")
++			done := make(chan struct{})
++			go func() {
++				defer close(done)
++				getLogs(rec, req)
++			}()
++
++			_ = client.SetDeadline(time.Now().Add(3 * time.Second))
++			resp, err := http.ReadResponse(bufio.NewReader(client), req)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if resp.StatusCode != http.StatusSwitchingProtocols {
++				t.Fatalf("status = %d, want 101", resp.StatusCode)
++			}
++
++			if mode == "ping_then_close_frame" {
++				if err := ws.WriteFrame(client, ws.MaskFrame(ws.NewPingFrame([]byte("hi")))); err != nil {
++					t.Fatal(err)
++				}
++				select {
++				case <-done:
++					t.Fatal("getLogs exited on Ping frame before Close")
++				case <-time.After(20 * time.Millisecond):
++				}
++				if err := ws.WriteFrame(client, ws.MaskFrame(ws.NewCloseFrame(ws.NewCloseFrameBody(ws.StatusNormalClosure, "")))); err != nil {
++					t.Fatal(err)
++				}
++			} else {
++				_ = client.Close()
++			}
++
++			select {
++			case <-done:
++			case <-time.After(2 * time.Second):
++				t.Fatalf("getLogs did not exit on idle WebSocket %s without error logs", mode)
++			}
++		})
++	}
++}
++
++func TestWSUpgradeClosesConnOnFlushError(t *testing.T) {
++	server, client := net.Pipe()
++	defer client.Close()
++	wrapped := failingFlushWriter{Conn: server}
++	req := newRouteWSRequest(t, "/logs")
++	rec := &memoryHijackRecorder{ResponseRecorder: httptest.NewRecorder(), conn: wrapped}
++
++	conn, _, err := wsUpgrade(req, rec)
++	if err == nil || conn != nil {
++		t.Fatalf("expected nil conn and error on flush failure, got (%v, %v)", conn, err)
++	}
++	if _, err := client.Read(make([]byte, 1)); err == nil {
++		t.Fatal("expected hijacked connection to be closed after flush failure")
++	}
++}
++
++func TestGetConnectionsWebSocketStopsImmediatelyOnDisconnect(t *testing.T) {
++	countTestManager(t)
++	server, client := net.Pipe()
++	defer client.Close()
++	defer server.Close()
++
++	rec := &memoryHijackRecorder{ResponseRecorder: httptest.NewRecorder(), conn: server}
++	req := newRouteWSRequest(t, "/?interval=60000")
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		getConnections(rec, req)
++	}()
++
++	_ = client.SetDeadline(time.Now().Add(3 * time.Second))
++	reader := bufio.NewReader(client)
++	resp, err := http.ReadResponse(reader, req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if resp.StatusCode != http.StatusSwitchingProtocols {
++		t.Fatalf("status = %d, want 101", resp.StatusCode)
++	}
++	hdr, err := ws.ReadHeader(reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	payload := make([]byte, hdr.Length)
++	if _, err := io.ReadFull(reader, payload); err != nil {
++		t.Fatal(err)
++	}
++	var snap statistic.Snapshot
++	if err := json.Unmarshal(payload, &snap); err != nil {
++		t.Fatalf("invalid initial snapshot JSON: %v", err)
++	}
++
++	_ = client.Close()
++	select {
++	case <-done:
++	case <-time.After(2 * time.Second):
++		t.Fatal("getConnections did not stop immediately on WebSocket disconnect")
++	}
++}
+diff --git a/hub/route/websocket_stream.go b/hub/route/websocket_stream.go
+new file mode 100644
+index 0000000..a1c459b
+--- /dev/null
++++ b/hub/route/websocket_stream.go
+@@ -0,0 +1,91 @@
++package route
++
++import (
++	"encoding/binary"
++	"io"
++	"math"
++	"net"
++	"time"
++
++	"github.com/metacubex/http"
++)
++
++const wsOpClose = 0x8
++
++func isValidConnectionsInterval(ms int) bool {
++	return ms > 0 && time.Duration(ms) <= math.MaxInt64/time.Millisecond
++}
++
++// streamDisconnect closes the returned channel when the HTTP request is canceled
++// or the upgraded WebSocket peer closes the connection.
++func streamDisconnect(r *http.Request, wsConn net.Conn) <-chan struct{} {
++	if wsConn == nil {
++		return r.Context().Done()
++	}
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		discardWSIncoming(wsConn)
++	}()
++	return done
++}
++
++func discardWSIncoming(wsConn net.Conn) {
++	var hdr [2]byte
++	var ext [8]byte
++	for {
++		if _, err := io.ReadFull(wsConn, hdr[:]); err != nil {
++			return
++		}
++		opcode := hdr[0] & 0x0f
++		masked := hdr[1]&0x80 != 0
++		length := uint64(hdr[1] & 0x7f)
++		switch length {
++		case 126:
++			if _, err := io.ReadFull(wsConn, ext[:2]); err != nil {
++				return
++			}
++			length = uint64(binary.BigEndian.Uint16(ext[:2]))
++		case 127:
++			if _, err := io.ReadFull(wsConn, ext[:8]); err != nil {
++				return
++			}
++			length = binary.BigEndian.Uint64(ext[:8])
++		}
++		if masked {
++			if _, err := io.ReadFull(wsConn, ext[:4]); err != nil {
++				return
++			}
++		}
++		if length > math.MaxInt64 {
++			return
++		}
++		if length > 0 {
++			if _, err := io.CopyN(io.Discard, wsConn, int64(length)); err != nil {
++				return
++			}
++		}
++		if opcode == wsOpClose {
++			return
++		}
++	}
++}
++
++func waitStreamTick(tick <-chan time.Time, disconnect <-chan struct{}) bool {
++	select {
++	case <-disconnect:
++		return false
++	case <-tick:
++		return true
++	}
++}
++
++func recvStreamEvent[T any](ch <-chan T, disconnect <-chan struct{}) (T, bool) {
++	select {
++	case <-disconnect:
++		var zero T
++		return zero, false
++	case v, ok := <-ch:
++		return v, ok
++	}
++}

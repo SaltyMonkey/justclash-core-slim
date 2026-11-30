@@ -305,14 +305,28 @@ mappings. WireGuard replacements wait for the previous device to close, includin
 during overlapping reloads.
 
 Providers refresh overdue caches once at startup and apply backoff after failed
-downloads or cache writes. HTTP 404, 410, and 429 set the next automatic
+downloads or cache writes. HTTP 401, 404, 410, and 429 set the next automatic
 retry to half the provider interval, rounded up to whole seconds. Other retry
 delays triple with successive failures and are capped at the provider interval.
-Responses exceeding \`size-limit\` are rejected before parsing or cache replacement.
+Responses exceeding \`size-limit\` are rejected from Content-Length before reading
+the body or before parsing or cache replacement.
 
 GeoIP and GeoSite .dat validation accepts custom databases without the CN
-category. The updater decodes replacements before saving them. HTTP proxies close
+category. The updater decodes replacements before saving them, keeps periodic
+GEO updates running after startup update errors with half-interval retries on
+failures (related to Citrus commit aa29eff), and rejects non-2xx responses on
+initial geodata downloads before creating target files. UI archive
+downloads verify HTTP 2xx status codes, cap archive size at 48 MiB, and limit
+extracted archives to 10,000 entries. HTTP proxies close
 the connection after a 407 when the request body remains unread.
+
+MMDB path discovery preserves \`GeoIP.dat\` as the GeoIP DAT filename so GeoIP
+DAT verification and updates remain independent of MMDB files (upstream PR
+#3275, with downstream tests). GEOSITE rules cache resolved matchers by cache
+generation (adapting upstream PR #3433 at revision
+2c49f6e76f4cb4df22d1e1115a67feac196f26c3), while removing persistent raw GeoSite
+domain caching and capping concurrent cold geodata parses at two reduce startup
+and steady-state memory usage.
 
 Configuration milestones and successful controller, inbound, DNS, and TUN starts
 are printed at INFO at every log level. The TLS controller loads client CA and
@@ -324,7 +338,24 @@ license text. Original copyright and license notices remain in effect.
 
 Patched Go dependencies are included under \`.downstream-deps\` with their
 original license files. The HTTP/2 request-body send buffer is capped at 32 KiB
-in both HTTP client implementations of the pinned HTTP library.
+in both HTTP client implementations of the pinned HTTP library. XHTTP HTTP/2
+transports coalesce concurrent cold or stalled dials per address with
+TCP-progress and backup-dial timers so \`reuse-settings\` \`max-connections\`
+bounds underlying sockets as well as HTTP transports. uTLS uses one Chrome
+155-based ClientHello for IDs 155, 156, 157, and 158, with \`HelloChrome_158\`
+as the default. It advertises \`trust_anchors\`. \`HelloEdge_157\` uses that
+Chrome spec with \`trust_anchors\` removed.
+Firefox IDs 156, 160, and 161 share one profile with a uniformly random
+GREASE ECH encapsulated key, and \`HelloFirefox_161\` is the default.
+\`HelloIOS_26\` uses the existing \`HelloSafari_26_3\` preset. uTLS keeps the
+private keys for secondary classical shares and shuffles movable Chrome TLS
+extensions uniformly via \`crypto/rand\`. The initial profile comparisons
+used bogdanfinn/tls-client and bogdanfinn/utls.
+
+Default builds use MetaCubeX Go 1.27. Chrome and Edge advertise their ML-DSA
+signature scheme IDs on all supported Go versions. TLS 1.3 handshakes that
+negotiate ML-DSA authentication require Go 1.27 or later. The Firefox
+profile advertises ECDSA and RSA signature schemes.
 EOF
 
 git -C "$SOURCE_DIR" add -A
@@ -516,12 +547,22 @@ fi
   echo "- SOCKS5 supports optional \`resolve-destination: true\` through the existing core DNS resolver."
   echo "- Proxy providers skip build-disabled protocols with a warning; other parse errors remain fatal and empty updates preserve the previous list."
   echo "- MRS loading reuses binary-reader buffers and uses synchronous zstd decoding to reduce temporary allocations (upstream PR #3423, with downstream tests)."
-  echo "- Overdue provider refreshes run once at startup. HTTP 404, 410, and 429 defer automatic retries by half the configured interval, rounded up to whole seconds. Other retry delays triple up to the interval."
-  echo "- Provider downloads that exceed \`size-limit\` are rejected before parsing, preserving the previous cache."
+  echo "- Overdue provider refreshes run once at startup. HTTP 401, 404, 410, and 429 defer automatic retries by half the configured interval, rounded up to whole seconds. Other retry delays triple up to the interval."
+  echo "- Provider downloads that exceed \`size-limit\` are rejected from Content-Length before reading the body or before parsing, preserving the previous cache."
   echo "- GeoIP and GeoSite .dat validation accepts custom databases without the CN category and decodes updates before saving them."
+  echo "- MMDB path discovery preserves \`GeoIP.dat\` as the GeoIP DAT filename (upstream PR #3275, with downstream tests)."
+  echo "- GEOSITE rules cache resolved matchers by cache generation to avoid repeated global lookups and allocations across reloads (upstream PR #3433)."
+  echo "- Raw GeoSite category domain slices are not kept after matcher compilation, and concurrent cold geodata parses are capped at 2."
   echo "- HTTP proxies close the connection after a 407 when the request body remains unread."
   echo "- Configuration milestones and successful controller, inbound, DNS, and TUN starts stay visible at INFO even with \`log-level: error\` or \`log-level: silent\`. DEBUG formatting is skipped when neither standard output nor log subscribers request it."
   echo "- Rejected reloads with a different fake-IP range preserve active mappings. WireGuard replacement waits for the previous device to close."
+  echo "- Dial-failure health checks probe the failing node first and only refresh that group's remaining filtered members when it stays dead, sharing the deduplicated probe controller (20-probe global limit)."
+  echo "- Sniffer skip caching ignores zero-byte EOF/closed pre-connects before initial payload bytes arrive."
+  echo "- UI archive downloads require HTTP 2xx status codes, enforce a 48 MiB archive limit, and limit extraction to 10,000 entries."
+  echo "- The periodic GEO updater keeps running after failed startup checks/updates (retrying after half the interval on failures), and initial geodata downloads verify HTTP 2xx status codes before creating the target file."
+  echo "- XHTTP HTTP/2 transports coalesce concurrent cold or stalled dials per address with TCP-progress and backup-dial timers so \`reuse-settings\` \`max-connections\` bounds underlying sockets as well as HTTP transports."
+  echo "- Default uTLS profiles select Chrome 158 (shared Chrome 155-based spec), Edge 157 (Chrome spec with \`trust_anchors\` removed), Firefox 161 (shared with Firefox 156 and 160), and iOS 26 (Safari 26.3 preset). uTLS keeps the private keys for secondary classical shares and uniformly shuffles movable Chrome extensions."
+  echo "- Default builds use MetaCubeX Go 1.27. Chrome and Edge advertise ML-DSA on all supported Go versions. TLS 1.3 handshakes that negotiate ML-DSA authentication require Go 1.27 or later."
   echo "- The runtime version carries the \`-slim\` suffix."
   echo
   echo "### Build profile"

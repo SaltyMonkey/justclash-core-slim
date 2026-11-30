@@ -1,0 +1,766 @@
+Add Chrome 155 through 158 ClientHello profiles
+
+This series targets MetaCubeX/utls v1.9.0-alpha.1.
+
+Use one Chrome 155-based ClientHello spec for HelloChrome_155,
+HelloChrome_156, HelloChrome_157, and HelloChrome_158. Set HelloChrome_Auto
+to HelloChrome_158. Add trust_anchors (0xca34) with a snapshot of 28 Chrome
+Root Store IDs, and replace the signature-scheme GREASE placeholder per
+connection. This patch adds the advertised ML-DSA scheme IDs. Patch 0007
+provides TLS verification on Go 1.27 and later.
+
+Checked locally against live ClientHello captures from Google Chrome
+158.0.8127.89 on Windows.
+
+MetaCubeX/utls #14 adds a separate opt-in Chrome 158 profile with the
+experimental server-padding request (0x12e0) from its 158.0.8127.88 capture.
+This shared preset uses the Chrome 155 extension set.
+
+Sources
+- Initial profile comparisons used bogdanfinn/tls-client Chrome_154 and its
+  sorted trust_anchors payload, and bogdanfinn/utls HelloChrome_155.
+  https://github.com/bogdanfinn/tls-client/blob/fd661997e17babcff36984b3325d4760fdca7b4a/profiles/internal_browser_profiles.go#L134
+  https://github.com/bogdanfinn/utls/blob/40d542347353c48720416399aaea024c97935f66/u_parrots.go#L1121
+- The Chrome 155 ClientHello comes from refraction-networking/utls 6ebdceb.
+  https://github.com/refraction-networking/utls/commit/6ebdceb2607e8c72942805af16ed4b8f052ee509
+- The trust anchor and GREASE implementation follows the mihomo-proxy-ros
+  uTLS patch, based on refraction-networking/utls a13c59f.
+  https://github.com/Medium1992/mihomo-proxy-ros/blob/main/core_patches/utls/upstream.patch
+- MetaCubeX/utls #14 documents the Chrome 158 capture for comparison.
+  https://github.com/MetaCubeX/utls/pull/14
+
+diff --git a/common.go b/common.go
+index 868c725..ad7cf77 100644
+--- a/common.go
++++ b/common.go
+@@ -444,6 +444,11 @@ const (
+ 	// EdDSA algorithms.
+ 	Ed25519 SignatureScheme = 0x0807
+ 
++	// ML-DSA algorithms.
++	MLDSA44 SignatureScheme = 0x0904
++	MLDSA65 SignatureScheme = 0x0905
++	MLDSA87 SignatureScheme = 0x0906
++
+ 	// Legacy signature and hash algorithms for TLS 1.2.
+ 	PKCS1WithSHA1 SignatureScheme = 0x0201
+ 	ECDSAWithSHA1 SignatureScheme = 0x0203
+diff --git a/common_string.go b/common_string.go
+index 1e868e7..f9ead4d 100644
+--- a/common_string.go
++++ b/common_string.go
+@@ -18,6 +18,9 @@ func _() {
+ 	_ = x[ECDSAWithP384AndSHA384-1283]
+ 	_ = x[ECDSAWithP521AndSHA512-1539]
+ 	_ = x[Ed25519-2055]
++	_ = x[MLDSA44-2308]
++	_ = x[MLDSA65-2309]
++	_ = x[MLDSA87-2310]
+ 	_ = x[PKCS1WithSHA1-513]
+ 	_ = x[ECDSAWithSHA1-515]
+ }
+@@ -32,10 +35,12 @@ const (
+ 	_SignatureScheme_name_6 = "PKCS1WithSHA512"
+ 	_SignatureScheme_name_7 = "ECDSAWithP521AndSHA512"
+ 	_SignatureScheme_name_8 = "PSSWithSHA256PSSWithSHA384PSSWithSHA512Ed25519"
++	_SignatureScheme_name_9 = "MLDSA44MLDSA65MLDSA87"
+ )
+ 
+ var (
+ 	_SignatureScheme_index_8 = [...]uint8{0, 13, 26, 39, 46}
++	_SignatureScheme_index_9 = [...]uint8{0, 7, 14, 21}
+ )
+ 
+ func (i SignatureScheme) String() string {
+@@ -59,6 +64,9 @@ func (i SignatureScheme) String() string {
+ 	case 2052 <= i && i <= 2055:
+ 		i -= 2052
+ 		return _SignatureScheme_name_8[_SignatureScheme_index_8[i]:_SignatureScheme_index_8[i+1]]
++	case 2308 <= i && i <= 2310:
++		i -= 2308
++		return _SignatureScheme_name_9[_SignatureScheme_index_9[i]:_SignatureScheme_index_9[i+1]]
+ 	default:
+ 		return "SignatureScheme(" + strconv.FormatInt(int64(i), 10) + ")"
+ 	}
+diff --git a/dicttls/exttype_values.go b/dicttls/exttype_values.go
+index cb0ef40..30cbea8 100644
+--- a/dicttls/exttype_values.go
++++ b/dicttls/exttype_values.go
+@@ -67,11 +67,12 @@ const (
+ 
+ // Not IANA assigned
+ const (
+-	ExtType_next_protocol_negotiation uint16 = 13172 // https://datatracker.ietf.org/doc/html/draft-agl-tls-nextprotoneg-04
+-	ExtType_application_settings      uint16 = 17513 // https://www.ietf.org/archive/id/draft-vvv-tls-alps-01.html
+-	ExtType_application_settings_new  uint16 = 17613 // https://www.ietf.org/archive/id/draft-vvv-tls-alps-01.html
+-	ExtType_channel_id_old            uint16 = 30031 // https://datatracker.ietf.org/doc/html/draft-balfanz-tls-channelid-01
+-	ExtType_channel_id                uint16 = 30032 // https://datatracker.ietf.org/doc/html/draft-balfanz-tls-channelid-01
++	ExtType_next_protocol_negotiation uint16 = 13172  // https://datatracker.ietf.org/doc/html/draft-agl-tls-nextprotoneg-04
++	ExtType_application_settings      uint16 = 17513  // https://www.ietf.org/archive/id/draft-vvv-tls-alps-01.html
++	ExtType_application_settings_new  uint16 = 17613  // https://www.ietf.org/archive/id/draft-vvv-tls-alps-01.html
++	ExtType_channel_id_old            uint16 = 30031  // https://datatracker.ietf.org/doc/html/draft-balfanz-tls-channelid-01
++	ExtType_channel_id                uint16 = 30032  // https://datatracker.ietf.org/doc/html/draft-balfanz-tls-channelid-01
++	ExtType_trust_anchors             uint16 = 0xca34 // draft-ietf-tls-trust-anchor-ids
+ )
+ 
+ var DictExtTypeValueIndexed = map[uint16]string{
+@@ -135,11 +136,12 @@ var DictExtTypeValueIndexed = map[uint16]string{
+ 	59:    "dnssec_chain",
+ 	65281: "renegotiation_info",
+ 
+-	13172: "next_protocol_negotiation",
+-	17513: "application_settings",
+-	17613: "application_settings_new",
+-	30031: "channel_id_old",
+-	30032: "channel_id",
++	13172:  "next_protocol_negotiation",
++	17513:  "application_settings",
++	17613:  "application_settings_new",
++	30031:  "channel_id_old",
++	30032:  "channel_id",
++	0xca34: "trust_anchors",
+ }
+ 
+ var DictExtTypeNameIndexed = map[string]uint16{
+@@ -209,4 +211,5 @@ var DictExtTypeNameIndexed = map[string]uint16{
+ 	"application_settings_new":  17613,
+ 	"channel_id_old":            30031,
+ 	"channel_id":                30032,
++	"trust_anchors":             0xca34,
+ }
+diff --git a/dicttls/signaturescheme.go b/dicttls/signaturescheme.go
+index d0b9803..70e5e3d 100644
+--- a/dicttls/signaturescheme.go
++++ b/dicttls/signaturescheme.go
+@@ -38,6 +38,9 @@ const (
+ 	SigScheme_ecdsa_brainpoolP256r1tls13_sha256 uint16 = 0x081A
+ 	SigScheme_ecdsa_brainpoolP384r1tls13_sha384 uint16 = 0x081B
+ 	SigScheme_ecdsa_brainpoolP512r1tls13_sha512 uint16 = 0x081C
++	SigScheme_mldsa44                           uint16 = 0x0904
++	SigScheme_mldsa65                           uint16 = 0x0905
++	SigScheme_mldsa87                           uint16 = 0x0906
+ )
+ 
+ var DictSignatureSchemeValueIndexed = map[uint16]string{
+@@ -75,6 +78,9 @@ var DictSignatureSchemeValueIndexed = map[uint16]string{
+ 	0x081A: "ecdsa_brainpoolP256r1tls13_sha256",
+ 	0x081B: "ecdsa_brainpoolP384r1tls13_sha384",
+ 	0x081C: "ecdsa_brainpoolP512r1tls13_sha512",
++	0x0904: "mldsa44",
++	0x0905: "mldsa65",
++	0x0906: "mldsa87",
+ }
+ 
+ var DictSignatureSchemeNameIndexed = map[string]uint16{
+@@ -113,4 +119,7 @@ var DictSignatureSchemeNameIndexed = map[string]uint16{
+ 	"ecdsa_brainpoolP256r1tls13_sha256":   0x081A,
+ 	"ecdsa_brainpoolP384r1tls13_sha384":   0x081B,
+ 	"ecdsa_brainpoolP512r1tls13_sha512":   0x081C,
++	"mldsa44":                             0x0904,
++	"mldsa65":                             0x0905,
++	"mldsa87":                             0x0906,
+ }
+diff --git a/u_browser_profiles_test.go b/u_browser_profiles_test.go
+new file mode 100644
+index 0000000..06738ce
+--- /dev/null
++++ b/u_browser_profiles_test.go
+@@ -0,0 +1,196 @@
++package tls
++
++import (
++	"bytes"
++	"encoding/json"
++	"io"
++	"net"
++	"reflect"
++	"testing"
++)
++
++func buildTestClientHelloWithRand(t *testing.T, id ClientHelloID, randSource io.Reader) *UConn {
++	t.Helper()
++	clientConn, serverConn := net.Pipe()
++	t.Cleanup(func() {
++		clientConn.Close()
++		serverConn.Close()
++	})
++	uconn := UClient(clientConn, &Config{ServerName: "example.com", Rand: randSource}, id)
++	if err := uconn.BuildHandshakeState(); err != nil {
++		t.Fatalf("%s: BuildHandshakeState failed: %v", id.Str(), err)
++	}
++	return uconn
++}
++
++func buildTestClientHello(t *testing.T, id ClientHelloID) *UConn {
++	t.Helper()
++	return buildTestClientHelloWithRand(t, id, nil)
++}
++
++type constByteReader byte
++
++func (b constByteReader) Read(p []byte) (int, error) {
++	for i := range p {
++		p[i] = byte(b)
++	}
++	return len(p), nil
++}
++
++func assertSigAlgGREASEReplaced(t *testing.T, id ClientHelloID) {
++	t.Helper()
++	uconn := buildTestClientHelloWithRand(t, id, constByteReader(0x20))
++	for _, ext := range uconn.Extensions {
++		if sigAlgs, ok := ext.(*SignatureAlgorithmsExtension); ok {
++			if len(sigAlgs.SupportedSignatureAlgorithms) == 0 {
++				t.Fatalf("%s: empty SignatureAlgorithmsExtension", id.Str())
++			}
++			// 0x20 maps to BoringSSL GREASE 0x2a2a, distinguishing replacement from GREASE_PLACEHOLDER (0x0a0a).
++			if got := sigAlgs.SupportedSignatureAlgorithms[0]; got != SignatureScheme(0x2a2a) {
++				t.Fatalf("%s: signature algorithm GREASE = %#04x, want 0x2a2a", id.Str(), uint16(got))
++			}
++			return
++		}
++	}
++	t.Fatalf("%s: missing SignatureAlgorithmsExtension", id.Str())
++}
++
++func assertSpecMatchesExcept(t *testing.T, a, b ClientHelloSpec, ignoreType reflect.Type) {
++	t.Helper()
++	if !reflect.DeepEqual(a.CipherSuites, b.CipherSuites) {
++		t.Fatalf("cipher suites differ: got %x want %x", a.CipherSuites, b.CipherSuites)
++	}
++	if !bytes.Equal(a.CompressionMethods, b.CompressionMethods) {
++		t.Fatalf("compression methods differ: got %x want %x", a.CompressionMethods, b.CompressionMethods)
++	}
++	countTypes := func(exts []TLSExtension) map[reflect.Type]int {
++		m := make(map[reflect.Type]int, len(exts))
++		for _, ext := range exts {
++			typ := reflect.TypeOf(ext)
++			if typ == ignoreType {
++				continue
++			}
++			m[typ]++
++		}
++		return m
++	}
++	if got, want := countTypes(a.Extensions), countTypes(b.Extensions); !reflect.DeepEqual(got, want) {
++		t.Fatalf("extension sets differ: got %v want %v", got, want)
++	}
++}
++
++func TestChrome158ProfileAndTrustAnchors(t *testing.T) {
++	if HelloChrome_Auto != HelloChrome_158 {
++		t.Fatalf("HelloChrome_Auto = %s, want %s", HelloChrome_Auto.Str(), HelloChrome_158.Str())
++	}
++
++	spec158, err := UTLSIdToSpec(HelloChrome_158)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, id := range []ClientHelloID{HelloChrome_155, HelloChrome_156, HelloChrome_157} {
++		spec, err := UTLSIdToSpec(id)
++		if err != nil {
++			t.Fatalf("%s: %v", id.Str(), err)
++		}
++		assertSpecMatchesExcept(t, spec, spec158, nil)
++		assertSigAlgGREASEReplaced(t, id)
++	}
++
++	uconn := buildTestClientHello(t, HelloChrome_158)
++
++	var sigAlgs *SignatureAlgorithmsExtension
++	var trustAnchors *TrustAnchorsExtension
++	for _, ext := range uconn.Extensions {
++		switch e := ext.(type) {
++		case *SignatureAlgorithmsExtension:
++			sigAlgs = e
++		case *TrustAnchorsExtension:
++			trustAnchors = e
++		}
++	}
++	if sigAlgs == nil {
++		t.Fatal("missing SignatureAlgorithmsExtension")
++	}
++	if len(sigAlgs.SupportedSignatureAlgorithms) < 4 {
++		t.Fatalf("unexpected signature algorithm count: %d", len(sigAlgs.SupportedSignatureAlgorithms))
++	}
++	greaseScheme := uint16(sigAlgs.SupportedSignatureAlgorithms[0])
++	if !isGREASEUint16(greaseScheme) {
++		t.Fatalf("signature algorithm GREASE is invalid: %#04x", greaseScheme)
++	}
++	assertSigAlgGREASEReplaced(t, HelloChrome_158)
++	wantMLDSA := []SignatureScheme{MLDSA44, MLDSA65, MLDSA87}
++	for i, scheme := range wantMLDSA {
++		if got := sigAlgs.SupportedSignatureAlgorithms[i+1]; got != scheme {
++			t.Fatalf("sigAlg[%d] = %v, want %v", i+1, got, scheme)
++		}
++		if gotStr := scheme.String(); len(gotStr) == 0 || gotStr[0] != 'M' {
++			t.Fatalf("unexpected ML-DSA String(): %q", gotStr)
++		}
++	}
++
++	if trustAnchors == nil {
++		t.Fatal("missing TrustAnchorsExtension")
++	}
++	if len(trustAnchors.TrustAnchorIDs) != 28 {
++		t.Fatalf("trust anchor count = %d, want 28", len(trustAnchors.TrustAnchorIDs))
++	}
++	if trustAnchors.Len() != 190 {
++		t.Fatalf("trust anchors wire len = %d, want 190", trustAnchors.Len())
++	}
++
++	wire := make([]byte, trustAnchors.Len())
++	n, err := trustAnchors.Read(wire)
++	if err != io.EOF || n != len(wire) {
++		t.Fatalf("TrustAnchorsExtension.Read = (%d, %v), want (%d, io.EOF)", n, err, len(wire))
++	}
++	parsedExt := ExtensionFromID(utlsExtensionTrustAnchors)
++	writer, ok := parsedExt.(TLSExtensionWriter)
++	if !ok {
++		t.Fatalf("ExtensionFromID(0xca34) returned %T, expected TLSExtensionWriter", parsedExt)
++	}
++	if wn, err := writer.Write(wire[4:]); err != nil || wn != len(wire[4:]) {
++		t.Fatalf("TrustAnchorsExtension.Write = (%d, %v)", wn, err)
++	}
++	parsed := writer.(*TrustAnchorsExtension)
++	if !reflect.DeepEqual(parsed.TrustAnchorIDs, trustAnchors.TrustAnchorIDs) {
++		t.Fatal("TrustAnchorsExtension round-trip mismatch")
++	}
++
++	raw := uconn.HandshakeState.Hello.Raw
++	record := make([]byte, 5+len(raw))
++	record[0] = byte(recordTypeHandshake)
++	record[1] = byte(VersionTLS10 >> 8)
++	record[2] = byte(VersionTLS10 & 0xff)
++	record[3] = byte(len(raw) >> 8)
++	record[4] = byte(len(raw))
++	copy(record[5:], raw)
++
++	fp := &Fingerprinter{}
++	if _, err := fp.FingerprintClientHello(record); err != nil {
++		t.Fatalf("Fingerprinter failed on HelloChrome_158 without AllowBluntMimicry: %v", err)
++	}
++
++	spec, err := UTLSIdToSpec(HelloChrome_155)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cloned := spec.clone()
++	for _, ext := range cloned.Extensions {
++		if ta, ok := ext.(*TrustAnchorsExtension); ok {
++			ta.TrustAnchorIDs[0][0] ^= 0xff
++		}
++	}
++	origFirst := chrome155TrustAnchorIDs()[0][0]
++	for _, ext := range spec.Extensions {
++		if ta, ok := ext.(*TrustAnchorsExtension); ok && ta.TrustAnchorIDs[0][0] != origFirst {
++			t.Fatal("cloning HelloChrome_155 mutated TrustAnchorsExtension source")
++		}
++	}
++
++	var emptyID TrustAnchorsExtension
++	if err := json.Unmarshal([]byte(`{"trust_anchor_ids":[""]}`), &emptyID); err == nil {
++		t.Fatal("expected UnmarshalJSON to reject empty trust anchor ID")
++	}
++}
+diff --git a/u_chrome155.go b/u_chrome155.go
+new file mode 100644
+index 0000000..c41b1c8
+--- /dev/null
++++ b/u_chrome155.go
+@@ -0,0 +1,38 @@
++package tls
++
++// chrome155TrustAnchorIDs returns the Chrome Root Store IDs advertised by a fresh
++// Google Chrome 155.0.8059.40 (macOS) connection. Chrome encodes the IDs in
++// lexicographic order. Return fresh slices because ClientHelloSpec is mutable.
++// Source: https://chromium.googlesource.com/chromium/src/+/refs/tags/155.0.8059.40/net/data/ssl/chrome_root_store/root_store.textproto
++func chrome155TrustAnchorIDs() [][]byte {
++	return [][]byte{
++		{0x82, 0xdf, 0x13, 0x02, 0x01},
++		{0x82, 0xdf, 0x13, 0x02, 0x06},
++		{0x82, 0xdf, 0x13, 0x02, 0x0d},
++		{0x82, 0xdf, 0x13, 0x02, 0x0e},
++		{0x82, 0xdf, 0x13, 0x02, 0x0f},
++		{0x82, 0xdf, 0x13, 0x02, 0x12},
++		{0x82, 0xdf, 0x13, 0x02, 0x13},
++		{0x82, 0xdf, 0x13, 0x02, 0x14},
++		{0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x07},
++		{0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x08},
++		{0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x09},
++		{0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0a},
++		{0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0b},
++		{0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0c},
++		{0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x0d},
++		{0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x12},
++		{0x83, 0x9a, 0x64, 0x8c, 0x9b, 0x2d, 0x01, 0x13},
++		{0xd6, 0x79, 0x09, 0x01},
++		{0xd6, 0x79, 0x09, 0x04},
++		{0xd6, 0x79, 0x09, 0x05},
++		{0xd6, 0x79, 0x09, 0x06},
++		{0xd6, 0x79, 0x09, 0x07},
++		{0xd6, 0x79, 0x09, 0x08},
++		{0xd6, 0x79, 0x09, 0x0a},
++		{0xd6, 0x79, 0x09, 0x0b},
++		{0xd6, 0x79, 0x09, 0x0c},
++		{0xd6, 0x79, 0x09, 0x0d},
++		{0xd6, 0x79, 0x09, 0x0f},
++	}
++}
+diff --git a/u_common.go b/u_common.go
+index 770507c..efaeb1e 100644
+--- a/u_common.go
++++ b/u_common.go
+@@ -41,6 +41,7 @@ const (
+ 	utlsFakeExtensionCustom             uint16 = 1234   // not IANA assigned, for ALPS
+ 	utlsExtensionECH                    uint16 = 0xfe0d // draft-ietf-tls-esni-17
+ 	utlsExtensionECHOuterExtensions     uint16 = 0xfd00 // draft-ietf-tls-esni-17
++	utlsExtensionTrustAnchors           uint16 = 0xca34 // draft-ietf-tls-trust-anchor-ids
+ 
+ 	// extensions with 'fake' prefix break connection, if server echoes them back
+ 	fakeExtensionEncryptThenMAC       uint16 = 22
+@@ -613,7 +614,7 @@ var (
+ 	HelloFirefox_120  = ClientHelloID{helloFirefox, "120", nil, nil}
+ 	HelloFirefox_148  = ClientHelloID{helloFirefox, "148", nil, nil}
+ 
+-	HelloChrome_Auto        = HelloChrome_133
++	HelloChrome_Auto        = HelloChrome_158
+ 	HelloChrome_58          = ClientHelloID{helloChrome, "58", nil, nil}
+ 	HelloChrome_62          = ClientHelloID{helloChrome, "62", nil, nil}
+ 	HelloChrome_70          = ClientHelloID{helloChrome, "70", nil, nil}
+@@ -645,6 +646,13 @@ var (
+ 	HelloChrome_131 = ClientHelloID{helloChrome, "131", nil, nil}
+ 	// Chrome w/ New ALPS codepoint
+ 	HelloChrome_133 = ClientHelloID{helloChrome, "133", nil, nil}
++	// Chrome 155.0.8059.40 on macOS, with ML-DSA signatures and a snapshot of
++	// the Chrome Root Store trust anchor IDs.
++	HelloChrome_155 = ClientHelloID{helloChrome, "155", nil, nil}
++	HelloChrome_156 = ClientHelloID{helloChrome, "156", nil, nil}
++	HelloChrome_157 = ClientHelloID{helloChrome, "157", nil, nil}
++	// Chrome 158 uses the shared Chrome 155-based ClientHello spec.
++	HelloChrome_158 = ClientHelloID{helloChrome, "158", nil, nil}
+ 
+ 	HelloIOS_Auto = HelloIOS_14
+ 	HelloIOS_11_1 = ClientHelloID{helloIOS, "111", nil, nil} // legacy "111" means 11.1
+diff --git a/u_conn.go b/u_conn.go
+index 08c044d..3a3b342 100644
+--- a/u_conn.go
++++ b/u_conn.go
+@@ -38,7 +38,7 @@ type UConn struct {
+ 
+ 	HandshakeState PubClientHandshakeState
+ 
+-	greaseSeed [ssl_grease_last_index]uint16
++	greaseSeed [ssl_grease_seed_count]uint16
+ 
+ 	omitSNIExtension bool
+ 
+diff --git a/u_parrots.go b/u_parrots.go
+index 425ab6d..9daca2a 100644
+--- a/u_parrots.go
++++ b/u_parrots.go
+@@ -964,6 +964,84 @@ func utlsIdToSpec(id ClientHelloID) (ClientHelloSpec, error) {
+ 				&UtlsGREASEExtension{},
+ 			}),
+ 		}, nil
++	case HelloChrome_155, HelloChrome_156, HelloChrome_157, HelloChrome_158:
++		return ClientHelloSpec{
++			CipherSuites: []uint16{
++				GREASE_PLACEHOLDER,
++				TLS_AES_128_GCM_SHA256,
++				TLS_AES_256_GCM_SHA384,
++				TLS_CHACHA20_POLY1305_SHA256,
++				TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
++				TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
++				TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
++				TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
++				TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
++				TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
++				TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
++				TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
++				TLS_RSA_WITH_AES_128_GCM_SHA256,
++				TLS_RSA_WITH_AES_256_GCM_SHA384,
++				TLS_RSA_WITH_AES_128_CBC_SHA,
++				TLS_RSA_WITH_AES_256_CBC_SHA,
++			},
++			CompressionMethods: []byte{
++				0x00, // compressionNone
++			},
++			Extensions: ShuffleChromeTLSExtensions([]TLSExtension{
++				&UtlsGREASEExtension{},
++				&SNIExtension{},
++				&ExtendedMasterSecretExtension{},
++				&RenegotiationInfoExtension{Renegotiation: RenegotiateOnceAsClient},
++				&SupportedCurvesExtension{[]CurveID{
++					GREASE_PLACEHOLDER,
++					X25519MLKEM768,
++					X25519,
++					CurveP256,
++					CurveP384,
++				}},
++				&SupportedPointsExtension{SupportedPoints: []byte{
++					0x00, // pointFormatUncompressed
++				}},
++				&SessionTicketExtension{},
++				&ALPNExtension{AlpnProtocols: []string{"h2", "http/1.1"}},
++				&StatusRequestExtension{},
++				&SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []SignatureScheme{
++					GREASE_PLACEHOLDER,
++					MLDSA44,
++					MLDSA65,
++					MLDSA87,
++					ECDSAWithP256AndSHA256,
++					PSSWithSHA256,
++					PKCS1WithSHA256,
++					ECDSAWithP384AndSHA384,
++					PSSWithSHA384,
++					PKCS1WithSHA384,
++					PSSWithSHA512,
++					PKCS1WithSHA512,
++				}},
++				&SCTExtension{},
++				&KeyShareExtension{[]KeyShare{
++					{Group: CurveID(GREASE_PLACEHOLDER), Data: []byte{0}},
++					{Group: X25519MLKEM768},
++					{Group: X25519},
++				}},
++				&PSKKeyExchangeModesExtension{[]uint8{
++					PskModeDHE,
++				}},
++				&SupportedVersionsExtension{[]uint16{
++					GREASE_PLACEHOLDER,
++					VersionTLS13,
++					VersionTLS12,
++				}},
++				&UtlsCompressCertExtension{[]CertCompressionAlgo{
++					CertCompressionBrotli,
++				}},
++				&ApplicationSettingsExtensionNew{SupportedProtocols: []string{"h2"}},
++				&TrustAnchorsExtension{TrustAnchorIDs: chrome155TrustAnchorIDs()},
++				BoringGREASEECH(),
++				&UtlsGREASEExtension{},
++			}),
++		}, nil
+ 	case HelloFirefox_55, HelloFirefox_56:
+ 		return ClientHelloSpec{
+ 			TLSVersMax: VersionTLS12,
+@@ -3064,7 +3142,7 @@ func (uconn *UConn) ApplyPreset(p *ClientHelloSpec) error {
+ 	}
+ 
+ 	// Currently, GREASE is assumed to come from BoringSSL
+-	grease_bytes := make([]byte, 2*ssl_grease_last_index)
++	grease_bytes := make([]byte, 2*ssl_grease_seed_count)
+ 	grease_extensions_seen := 0
+ 	_, err = io.ReadFull(uconn.config.rand(), grease_bytes)
+ 	if err != nil {
+@@ -3073,7 +3151,7 @@ func (uconn *UConn) ApplyPreset(p *ClientHelloSpec) error {
+ 	for i := range uconn.greaseSeed {
+ 		uconn.greaseSeed[i] = binary.LittleEndian.Uint16(grease_bytes[2*i : 2*i+2])
+ 	}
+-	if GetBoringGREASEValue(uconn.greaseSeed, ssl_grease_extension1) == GetBoringGREASEValue(uconn.greaseSeed, ssl_grease_extension2) {
++	if getBoringGREASEValue(uconn.greaseSeed[:], ssl_grease_extension1) == getBoringGREASEValue(uconn.greaseSeed[:], ssl_grease_extension2) {
+ 		uconn.greaseSeed[ssl_grease_extension2] ^= 0x1010
+ 	}
+ 
+@@ -3081,7 +3159,7 @@ func (uconn *UConn) ApplyPreset(p *ClientHelloSpec) error {
+ 	copy(hello.CipherSuites, p.CipherSuites)
+ 	for i := range hello.CipherSuites {
+ 		if isGREASEUint16(hello.CipherSuites[i]) { // just in case the user set a GREASE value instead of unGREASEd
+-			hello.CipherSuites[i] = GetBoringGREASEValue(uconn.greaseSeed, ssl_grease_cipher)
++			hello.CipherSuites[i] = getBoringGREASEValue(uconn.greaseSeed[:], ssl_grease_cipher)
+ 		}
+ 	}
+ 
+@@ -3117,9 +3195,9 @@ func (uconn *UConn) ApplyPreset(p *ClientHelloSpec) error {
+ 		case *UtlsGREASEExtension:
+ 			switch grease_extensions_seen {
+ 			case 0:
+-				ext.Value = GetBoringGREASEValue(uconn.greaseSeed, ssl_grease_extension1)
++				ext.Value = getBoringGREASEValue(uconn.greaseSeed[:], ssl_grease_extension1)
+ 			case 1:
+-				ext.Value = GetBoringGREASEValue(uconn.greaseSeed, ssl_grease_extension2)
++				ext.Value = getBoringGREASEValue(uconn.greaseSeed[:], ssl_grease_extension2)
+ 				ext.Body = []byte{0}
+ 			default:
+ 				return errors.New("at most 2 grease extensions are supported")
+@@ -3128,7 +3206,13 @@ func (uconn *UConn) ApplyPreset(p *ClientHelloSpec) error {
+ 		case *SupportedCurvesExtension:
+ 			for i := range ext.Curves {
+ 				if isGREASEUint16(uint16(ext.Curves[i])) {
+-					ext.Curves[i] = CurveID(GetBoringGREASEValue(uconn.greaseSeed, ssl_grease_group))
++					ext.Curves[i] = CurveID(getBoringGREASEValue(uconn.greaseSeed[:], ssl_grease_group))
++				}
++			}
++		case *SignatureAlgorithmsExtension:
++			for i, scheme := range ext.SupportedSignatureAlgorithms {
++				if isGREASEUint16(uint16(scheme)) {
++					ext.SupportedSignatureAlgorithms[i] = SignatureScheme(getBoringGREASEValue(uconn.greaseSeed[:], ssl_grease_signature_algorithm))
+ 				}
+ 			}
+ 		case *KeyShareExtension:
+@@ -3137,7 +3221,7 @@ func (uconn *UConn) ApplyPreset(p *ClientHelloSpec) error {
+ 			for i := range ext.KeyShares {
+ 				curveID := ext.KeyShares[i].Group
+ 				if isGREASEUint16(uint16(curveID)) { // just in case the user set a GREASE value instead of unGREASEd
+-					ext.KeyShares[i].Group = CurveID(GetBoringGREASEValue(uconn.greaseSeed, ssl_grease_group))
++					ext.KeyShares[i].Group = CurveID(getBoringGREASEValue(uconn.greaseSeed[:], ssl_grease_group))
+ 					continue
+ 				}
+ 				if len(ext.KeyShares[i].Data) > 1 {
+@@ -3224,7 +3308,7 @@ func (uconn *UConn) ApplyPreset(p *ClientHelloSpec) error {
+ 		case *SupportedVersionsExtension:
+ 			for i := range ext.Versions {
+ 				if isGREASEUint16(ext.Versions[i]) { // just in case the user set a GREASE value instead of unGREASEd
+-					ext.Versions[i] = GetBoringGREASEValue(uconn.greaseSeed, ssl_grease_version)
++					ext.Versions[i] = getBoringGREASEValue(uconn.greaseSeed[:], ssl_grease_version)
+ 				}
+ 			}
+ 		case *NPNExtension:
+diff --git a/u_tls_extensions.go b/u_tls_extensions.go
+index 77ee10c..8efe37b 100644
+--- a/u_tls_extensions.go
++++ b/u_tls_extensions.go
+@@ -79,6 +79,8 @@ func ExtensionFromID(id uint16) TLSExtension {
+ 		return &FakeChannelIDExtension{}
+ 	case utlsExtensionECH:
+ 		return &GREASEEncryptedClientHelloExtension{}
++	case utlsExtensionTrustAnchors:
++		return &TrustAnchorsExtension{}
+ 	case extensionRenegotiationInfo:
+ 		return &RenegotiationInfoExtension{}
+ 	default:
+@@ -966,9 +968,14 @@ const (
+ 	ssl_grease_extension2
+ 	ssl_grease_version
+ 	ssl_grease_ticket_extension
+-	ssl_grease_last_index = ssl_grease_ticket_extension
++	ssl_grease_ech_config_id
++	ssl_grease_signature_algorithm
++	ssl_grease_seed_count
+ )
+ 
++// Preserve the array size accepted by the exported GetBoringGREASEValue helper.
++const ssl_grease_last_index = ssl_grease_ticket_extension
++
+ // it is responsibility of user not to generate multiple grease extensions with same value
+ type UtlsGREASEExtension struct {
+ 	Value uint16
+@@ -981,6 +988,10 @@ func (e *UtlsGREASEExtension) writeToUConn(uc *UConn) error {
+ 
+ // will panic if ssl_grease_last_index[index] is out of bounds.
+ func GetBoringGREASEValue(greaseSeed [ssl_grease_last_index]uint16, index int) uint16 {
++	return getBoringGREASEValue(greaseSeed[:], index)
++}
++
++func getBoringGREASEValue(greaseSeed []uint16, index int) uint16 {
+ 	// GREASE value is back from deterministic to random.
+ 	// https://github.com/google/boringssl/blob/a365138ac60f38b64bfc608b493e0f879845cb88/ssl/handshake_client.c#L530
+ 	ret := uint16(greaseSeed[index])
+diff --git a/u_trust_anchors.go b/u_trust_anchors.go
+new file mode 100644
+index 0000000..4fc9fb4
+--- /dev/null
++++ b/u_trust_anchors.go
+@@ -0,0 +1,103 @@
++package tls
++
++import (
++	"encoding/json"
++	"errors"
++	"fmt"
++	"io"
++
++	"golang.org/x/crypto/cryptobyte"
++)
++
++// TrustAnchorsExtension implements the draft trust_anchors ClientHello extension
++// (0xca34). Each TrustAnchorID contains 1 to 255 bytes; an empty list is valid.
++// The IDs are advertised to the server and do not change Config.RootCAs.
++type TrustAnchorsExtension struct {
++	TrustAnchorIDs [][]byte `json:"trust_anchor_ids"`
++}
++
++func (e *TrustAnchorsExtension) writeToUConn(_ *UConn) error {
++	return nil
++}
++
++func (e *TrustAnchorsExtension) Len() int {
++	n := 6 // Extension header and RequestedTrustAnchorList length.
++	for _, id := range e.TrustAnchorIDs {
++		n += 1 + len(id)
++	}
++	return n
++}
++
++func (e *TrustAnchorsExtension) validate() error {
++	listLen := 0
++	for _, id := range e.TrustAnchorIDs {
++		if len(id) == 0 || len(id) > 255 {
++			return fmt.Errorf("tls: trust anchor ID length %d is outside 1..255", len(id))
++		}
++		listLen += 1 + len(id)
++		// The extension_data length also includes the two-byte list length.
++		if listLen > (1<<16)-3 {
++			return errors.New("tls: trust anchors extension data exceeds 65535 bytes")
++		}
++	}
++	return nil
++}
++
++func (e *TrustAnchorsExtension) Read(b []byte) (int, error) {
++	if err := e.validate(); err != nil {
++		return 0, err
++	}
++	if len(b) < e.Len() {
++		return 0, io.ErrShortBuffer
++	}
++	listLen := e.Len() - 6
++	b[0] = byte(utlsExtensionTrustAnchors >> 8)
++	b[1] = byte(utlsExtensionTrustAnchors & 0xff)
++	b[2] = byte((2 + listLen) >> 8)
++	b[3] = byte(2 + listLen)
++	b[4] = byte(listLen >> 8)
++	b[5] = byte(listLen)
++	offset := 6
++	for _, id := range e.TrustAnchorIDs {
++		b[offset] = byte(len(id))
++		offset++
++		offset += copy(b[offset:], id)
++	}
++	return offset, io.EOF
++}
++
++func (e *TrustAnchorsExtension) Write(b []byte) (int, error) {
++	if len(b) > (1<<16)-1 {
++		return 0, errors.New("tls: trust anchors extension data exceeds 65535 bytes")
++	}
++	extData := cryptobyte.String(b)
++	var list cryptobyte.String
++	if !extData.ReadUint16LengthPrefixed(&list) || !extData.Empty() {
++		return 0, errors.New("tls: unable to read trust anchors extension data")
++	}
++	ids := make([][]byte, 0)
++	for !list.Empty() {
++		var id cryptobyte.String
++		if !list.ReadUint8LengthPrefixed(&id) || id.Empty() {
++			return 0, errors.New("tls: unable to read trust anchor ID")
++		}
++		ids = append(ids, append([]byte(nil), id...))
++	}
++	e.TrustAnchorIDs = ids
++	return len(b), nil
++}
++
++func (e *TrustAnchorsExtension) UnmarshalJSON(data []byte) error {
++	var value struct {
++		TrustAnchorIDs [][]byte `json:"trust_anchor_ids"`
++	}
++	if err := json.Unmarshal(data, &value); err != nil {
++		return err
++	}
++	parsed := TrustAnchorsExtension{TrustAnchorIDs: value.TrustAnchorIDs}
++	if err := parsed.validate(); err != nil {
++		return err
++	}
++	e.TrustAnchorIDs = parsed.TrustAnchorIDs
++	return nil
++}

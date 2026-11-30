@@ -1,0 +1,17 @@
+Use the MetaCubeX Go 1.27 toolchain for default build jobs
+
+Select the Go 1.27 archive from the existing MetaCubeX fork. Jobs with
+an explicit toolchain, including LoongArch ABI 1, keep their own version.
+
+diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
+--- a/.github/workflows/build.yml
++++ b/.github/workflows/build.yml
+@@ -164,7 +164,7 @@ jobs:
+       uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+       with:
+         go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
+-        go-version: '1.26'
++        go-version: '1.27'
+ 
+     - name: Set up Go
+       if: ${{ matrix.jobs.goversion != '' && matrix.jobs.goversion != 'custom' }}

@@ -1,0 +1,181 @@
+Keep periodic GEO updater running and retry at half interval on failure.
+
+Do not return early from RegisterGeoUpdater when reading database
+timestamps fails or the overdue startup update fails. Treat unknown
+timestamps as overdue, keep the updater running, and wait half the
+configured interval after failed updates until a later update succeeds.
+
+Related: https://github.com/getmikan/Citrus/commit/aa29eff
+
+diff --git a/component/updater/update_geo.go b/component/updater/update_geo.go
+index a3b5488..367ce6d 100644
+--- a/component/updater/update_geo.go
++++ b/component/updater/update_geo.go
+@@ -233,29 +233,60 @@ func RegisterGeoUpdater() {
+ 	}
+ 
+ 	go func() {
+-		ticker := time.NewTicker(time.Duration(updateInterval) * time.Hour)
+-		defer ticker.Stop()
+-
+-		lastUpdate, err := getUpdateTime()
+-		if err != nil {
+-			log.Errorln("[GEO] Get GEO database update time error: %s", err.Error())
+-			return
++		interval := time.Duration(updateInterval) * time.Hour
++		var timer *time.Timer
++		wait := func(d time.Duration) <-chan time.Time {
++			if timer == nil {
++				timer = time.NewTimer(d)
++			} else {
++				timer.Reset(d)
++			}
++			return timer.C
+ 		}
++		defer func() {
++			if timer != nil {
++				timer.Stop()
++			}
++		}()
++		runGeoUpdater(interval, wait, getUpdateTime, UpdateGeoDatabases)
++	}()
++}
++
++func geoRetryDelay(interval time.Duration, err error) time.Duration {
++	if err != nil {
++		return interval / 2
++	}
++	return interval
++}
+ 
++// runGeoUpdater updates overdue or missing databases once at startup, then waits
++// interval after successes or interval/2 after failures before the next check.
++// Related to https://github.com/getmikan/Citrus/commit/aa29eff.
++func runGeoUpdater(interval time.Duration, wait func(time.Duration) <-chan time.Time, lastUpdateTime func() (time.Time, error), update func() error) {
++	delay := interval
++	lastUpdate, err := lastUpdateTime()
++	if err != nil {
++		log.Errorln("[GEO] Get GEO database update time error: %s", err.Error())
++	} else {
+ 		log.Infoln("[GEO] last update time %s", lastUpdate)
+-		if lastUpdate.Add(time.Duration(updateInterval) * time.Hour).Before(time.Now()) {
+-			log.Infoln("[GEO] Database has not been updated for %v, update now", time.Duration(updateInterval)*time.Hour)
+-			if err := UpdateGeoDatabases(); err != nil {
+-				log.Errorln("[GEO] Failed to update GEO database: %s", err.Error())
+-				return
+-			}
++	}
++	if err != nil || lastUpdate.Add(interval).Before(time.Now()) {
++		log.Infoln("[GEO] Database has not been updated for %v, update now", interval)
++		if err := update(); err != nil {
++			delay = geoRetryDelay(interval, err)
++			log.Errorln("[GEO] Failed to update GEO database (retry in %v): %s", delay, err.Error())
+ 		}
++	}
+ 
+-		for range ticker.C {
+-			log.Infoln("[GEO] updating database every %d hours", updateInterval)
+-			if err := UpdateGeoDatabases(); err != nil {
+-				log.Errorln("[GEO] Failed to update GEO database: %s", err.Error())
+-			}
++	for ch := wait(delay); ch != nil; ch = wait(delay) {
++		if _, ok := <-ch; !ok {
++			return
+ 		}
+-	}()
++		log.Infoln("[GEO] updating database every %v", interval)
++		err := update()
++		delay = geoRetryDelay(interval, err)
++		if err != nil {
++			log.Errorln("[GEO] Failed to update GEO database (retry in %v): %s", delay, err.Error())
++		}
++	}
+ }
+diff --git a/component/updater/update_geo_test.go b/component/updater/update_geo_test.go
+new file mode 100644
+index 0000000..a0d6fa0
+--- /dev/null
++++ b/component/updater/update_geo_test.go
+@@ -0,0 +1,82 @@
++package updater
++
++import (
++	"errors"
++	"slices"
++	"testing"
++	"time"
++)
++
++func recordGeoWaits(limit int, delays *[]time.Duration) func(time.Duration) <-chan time.Time {
++	return func(d time.Duration) <-chan time.Time {
++		*delays = append(*delays, d)
++		if len(*delays) >= limit {
++			return nil
++		}
++		ch := make(chan time.Time, 1)
++		ch <- time.Now()
++		return ch
++	}
++}
++
++func TestGeoUpdaterRetriesAtHalfIntervalAfterFailure(t *testing.T) {
++	const interval = 24 * time.Hour
++
++	t.Run("startup error uses half interval until update succeeds", func(t *testing.T) {
++		for _, tc := range []struct {
++			name       string
++			lastUpdate func() (time.Time, error)
++		}{
++			{
++				name:       "overdue",
++				lastUpdate: func() (time.Time, error) { return time.Now().Add(-48 * time.Hour), nil },
++			},
++			{
++				name:       "missing update time",
++				lastUpdate: func() (time.Time, error) { return time.Time{}, errors.New("no database files") },
++			},
++		} {
++			t.Run(tc.name, func(t *testing.T) {
++				var delays []time.Duration
++				calls := 0
++				update := func() error {
++					calls++
++					if calls <= 2 {
++						return errors.New("network not ready")
++					}
++					return nil
++				}
++
++				runGeoUpdater(interval, recordGeoWaits(3, &delays), tc.lastUpdate, update)
++				if calls != 3 {
++					t.Fatalf("got %d updates, want 3 (startup + retry + recovery)", calls)
++				}
++				want := []time.Duration{interval / 2, interval / 2, interval}
++				if !slices.Equal(delays, want) {
++					t.Fatalf("waits = %v, want %v", delays, want)
++				}
++			})
++		}
++	})
++
++	t.Run("fresh database waits full interval then halves on failure and restores on success", func(t *testing.T) {
++		var delays []time.Duration
++		calls := 0
++		update := func() error {
++			calls++
++			if calls == 1 {
++				return errors.New("temporary error")
++			}
++			return nil
++		}
++
++		runGeoUpdater(interval, recordGeoWaits(3, &delays), func() (time.Time, error) { return time.Now(), nil }, update)
++		if calls != 2 {
++			t.Fatalf("got %d updates, want 2 (no startup update + 2 scheduled runs)", calls)
++		}
++		want := []time.Duration{interval, interval / 2, interval}
++		if !slices.Equal(delays, want) {
++			t.Fatalf("waits = %v, want %v", delays, want)
++		}
++	})
++}

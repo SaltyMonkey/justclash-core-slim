@@ -1,0 +1,955 @@
+Deduplicate provider health probes and limit active probes to 20.
+
+Use one controller for default and extra provider checks. Checks with the
+same proxy, URL, expected status, and timeout join a running probe.
+Waiting for a network slot uses the caller's context. The probe timeout
+starts when a slot is acquired.
+
+Automatic checks skip a recent probe within half their interval, capped
+at 15 seconds. Explicit provider HealthCheck calls bypass recent results
+and still join matching probes in progress.
+
+When a probe owner is canceled, an active waiter can retry. Canceled
+probes are excluded from the freshness cache, and a timer expires cached
+entries even when the controller is idle.
+
+diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
+index 822a00d..252d4b4 100644
+--- a/adapter/provider/healthcheck.go
++++ b/adapter/provider/healthcheck.go
+@@ -121,33 +121,44 @@ func (hc *HealthCheck) touch() {
+ }
+ 
+ func (hc *HealthCheck) check() {
++	hc.checkWithForce(false)
++}
++
++func (hc *HealthCheck) checkWithForce(force bool) {
+ 	if len(hc.proxies) == 0 {
+ 		return
+ 	}
+ 
+-	_, _, _ = hc.singleDo.Do(func() (struct{}, error) {
++	run := func() {
+ 		id := utils.NewUUIDV4().String()
+ 		log.Debugln("Start New Health Checking {%s}", id)
+ 		b := new(errgroup.Group)
+-		b.SetLimit(10)
++		b.SetLimit(healthCheckGlobalConcurrency)
+ 
+ 		// execute default health check
+ 		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
+-		hc.execute(b, hc.url, id, option)
++		hc.execute(b, hc.url, id, option, force)
+ 
+ 		// execute extra health check
+ 		if len(hc.extra) != 0 {
+ 			for url, option := range hc.extra {
+-				hc.execute(b, url, id, option)
++				hc.execute(b, url, id, option, force)
+ 			}
+ 		}
+ 		_ = b.Wait()
+ 		log.Debugln("Finish A Health Checking {%s}", id)
++	}
++	if force {
++		run()
++		return
++	}
++	_, _, _ = hc.singleDo.Do(func() (struct{}, error) {
++		run()
+ 		return struct{}{}, nil
+ 	})
+ }
+ 
+-func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption) {
++func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption, force bool) {
+ 	url = strings.TrimSpace(url)
+ 	if len(url) == 0 {
+ 		log.Debugln("Health Check has been skipped due to testUrl is empty, {%s}", uid)
+@@ -178,11 +189,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+ 
+ 		p := proxy
+ 		b.Go(func() error {
+-			ctx, cancel := context.WithTimeout(hc.ctx, hc.timeout)
+-			defer cancel()
+-			log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
+-			_, _ = p.URLTest(ctx, url, expectedStatus)
+-			log.Debugln("Health Checked, proxy: %s, url: %s, alive: %t, delay: %d ms uid: {%s}", p.Name(), url, p.AliveForTestUrl(url), p.LastDelayForTestUrl(url), uid)
++			hc.runProbe(p, url, uid, expectedStatus, force)
+ 			return nil
+ 		})
+ 	}
+diff --git a/adapter/provider/healthcheck_controller.go b/adapter/provider/healthcheck_controller.go
+new file mode 100644
+index 0000000..6a7f309
+--- /dev/null
++++ b/adapter/provider/healthcheck_controller.go
+@@ -0,0 +1,241 @@
++package provider
++
++import (
++	"context"
++	"errors"
++	"reflect"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/metacubex/mihomo/common/utils"
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/log"
++)
++
++const (
++	healthCheckGlobalConcurrency = 20
++	healthCheckMaxFreshWindow    = 15 * time.Second
++)
++
++type healthCheckProbeKey struct {
++	timeout        time.Duration
++	proxy          any
++	url            string
++	expectedStatus string
++}
++
++type inFlightHealthProbe struct {
++	done     chan struct{}
++	canceled atomic.Bool
++}
++
++// healthCheckSemaphore bounds active network probes across all HealthCheck instances.
++type healthCheckSemaphore struct {
++	slots chan struct{}
++}
++
++// healthCheckController deduplicates HealthCheck probes and caps total probe concurrency.
++type healthCheckController struct {
++	mu          sync.Mutex
++	inFlight    map[healthCheckProbeKey]*inFlightHealthProbe
++	recent      map[healthCheckProbeKey]time.Time
++	expiryTimer *time.Timer
++	now         func() time.Time
++	sem         *healthCheckSemaphore
++}
++
++var globalHealthCheckController = newHealthCheckController(
++	time.Now,
++	newHealthCheckSemaphore(healthCheckGlobalConcurrency),
++)
++
++func newHealthCheckSemaphore(limit int) *healthCheckSemaphore {
++	if limit <= 0 {
++		return &healthCheckSemaphore{}
++	}
++	return &healthCheckSemaphore{
++		slots: make(chan struct{}, limit),
++	}
++}
++
++func (s *healthCheckSemaphore) acquire(ctx context.Context) (func(), bool) {
++	if s == nil || s.slots == nil {
++		return func() {}, true
++	}
++	if ctx.Err() != nil {
++		return nil, false
++	}
++	select {
++	case s.slots <- struct{}{}:
++		// Guard against Go's pseudo-random select choice when ctx was also canceled.
++		if ctx.Err() != nil {
++			<-s.slots
++			return nil, false
++		}
++		var released atomic.Bool
++		return func() {
++			if released.CompareAndSwap(false, true) {
++				<-s.slots
++			}
++		}, true
++	case <-ctx.Done():
++		return nil, false
++	}
++}
++
++func newHealthCheckController(nowFn func() time.Time, sem *healthCheckSemaphore) *healthCheckController {
++	if nowFn == nil {
++		nowFn = time.Now
++	}
++	return &healthCheckController{
++		inFlight: make(map[healthCheckProbeKey]*inFlightHealthProbe),
++		recent:   make(map[healthCheckProbeKey]time.Time),
++		now:      nowFn,
++		sem:      sem,
++	}
++}
++
++func proxyDedupID(p C.Proxy) any {
++	if p == nil {
++		return nil
++	}
++	if t := reflect.TypeOf(p); t != nil && t.Comparable() {
++		return p
++	}
++	return p.Name()
++}
++
++func (hc *HealthCheck) checkForced() {
++	hc.checkWithForce(true)
++}
++
++func (hc *HealthCheck) freshWindow() time.Duration {
++	if hc.interval <= 0 {
++		return 0
++	}
++	window := hc.interval / 2
++	if window > healthCheckMaxFreshWindow {
++		window = healthCheckMaxFreshWindow
++	}
++	return window
++}
++
++func (hc *HealthCheck) runProbe(p C.Proxy, url, uid string, expectedStatus utils.IntRanges[uint16], force bool) {
++	executed := globalHealthCheckController.run(hc.ctx, hc.timeout, p, url, expectedStatus, hc.freshWindow(), force, func() {
++		log.Debugln("Health Checking, proxy: %s, url: %s, id: {%s}", p.Name(), url, uid)
++	})
++	if executed {
++		log.Debugln("Health Checked, proxy: %s, url: %s, alive: %t, delay: %d ms uid: {%s}", p.Name(), url, p.AliveForTestUrl(url), p.LastDelayForTestUrl(url), uid)
++	}
++}
++
++func (c *healthCheckController) run(parentCtx context.Context, timeout time.Duration, p C.Proxy, url string, expectedStatus utils.IntRanges[uint16], freshWindow time.Duration, force bool, onStart func()) bool {
++	key := healthCheckProbeKey{
++		timeout:        timeout,
++		proxy:          proxyDedupID(p),
++		url:            url,
++		expectedStatus: expectedStatus.String(),
++	}
++
++	for {
++		c.mu.Lock()
++		if flight := c.inFlight[key]; flight != nil {
++			c.mu.Unlock()
++			select {
++			case <-flight.done:
++				// Only retry if the in-flight owner was canceled while this caller is still active.
++				if flight.canceled.Load() && parentCtx.Err() == nil {
++					continue
++				}
++				return false
++			case <-parentCtx.Done():
++				return false
++			}
++		}
++
++		now := c.now()
++		if !force && freshWindow > 0 {
++			if last, ok := c.recent[key]; ok {
++				age := now.Sub(last)
++				if age >= 0 && age < freshWindow {
++					c.mu.Unlock()
++					return false
++				}
++				delete(c.recent, key)
++			}
++		}
++
++		flight := &inFlightHealthProbe{done: make(chan struct{})}
++		c.inFlight[key] = flight
++		c.mu.Unlock()
++
++		var completed bool
++		var err error
++		var probeCtx context.Context
++		var probeCancel context.CancelFunc
++		var release func()
++		func() {
++			defer func() {
++				if release != nil {
++					release()
++				}
++				// Evaluate probeCtx.Err() before probeCancel() so local cleanup does not look like cancellation.
++				canceled := !completed || parentCtx.Err() != nil || (errors.Is(err, context.Canceled) && probeCtx != nil && probeCtx.Err() == context.Canceled)
++				if probeCancel != nil {
++					probeCancel()
++				}
++				flight.canceled.Store(canceled)
++				c.mu.Lock()
++				delete(c.inFlight, key)
++				if !canceled {
++					c.recent[key] = c.now()
++					if c.expiryTimer == nil {
++						c.expiryTimer = time.AfterFunc(healthCheckMaxFreshWindow, c.expireRecent)
++					}
++				}
++				c.mu.Unlock()
++				close(flight.done)
++			}()
++
++			var ok bool
++			release, ok = c.sem.acquire(parentCtx)
++			if !ok {
++				return
++			}
++
++			if timeout > 0 {
++				probeCtx, probeCancel = context.WithTimeout(parentCtx, timeout)
++			} else {
++				probeCtx = parentCtx
++			}
++			if onStart != nil {
++				onStart()
++			}
++			_, err = p.URLTest(probeCtx, url, expectedStatus)
++			completed = true
++		}()
++		return release != nil
++	}
++}
++
++func (c *healthCheckController) expireRecent() {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++
++	now := c.now()
++	next := healthCheckMaxFreshWindow
++	for key, ts := range c.recent {
++		age := now.Sub(ts)
++		if age < 0 || age >= healthCheckMaxFreshWindow {
++			delete(c.recent, key)
++		} else if remaining := healthCheckMaxFreshWindow - age; remaining < next {
++			next = remaining
++		}
++	}
++	if len(c.recent) == 0 {
++		c.expiryTimer = nil
++		return
++	}
++	c.expiryTimer.Reset(next)
++}
+diff --git a/adapter/provider/healthcheck_controller_test.go b/adapter/provider/healthcheck_controller_test.go
+new file mode 100644
+index 0000000..a24bbc1
+--- /dev/null
++++ b/adapter/provider/healthcheck_controller_test.go
+@@ -0,0 +1,607 @@
++package provider
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/common/utils"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type probeTestAdapter struct {
++	C.ProxyAdapter
++	name   string
++	onDial func(context.Context) (C.Conn, error)
++}
++
++func (a *probeTestAdapter) Name() string {
++	return a.name
++}
++
++func (a *probeTestAdapter) DialContext(ctx context.Context, _ *C.Metadata) (C.Conn, error) {
++	return a.onDial(ctx)
++}
++
++func withFakeHealthCheckController(t *testing.T, initial time.Time, limit int) func(time.Duration) {
++	t.Helper()
++	var mu sync.Mutex
++	cur := initial
++	prev := globalHealthCheckController
++	globalHealthCheckController = newHealthCheckController(func() time.Time {
++		mu.Lock()
++		defer mu.Unlock()
++		return cur
++	}, newHealthCheckSemaphore(limit))
++	c := globalHealthCheckController
++	t.Cleanup(func() {
++		c.mu.Lock()
++		if c.expiryTimer != nil {
++			c.expiryTimer.Stop()
++		}
++		c.mu.Unlock()
++		globalHealthCheckController = prev
++	})
++	return func(d time.Duration) {
++		mu.Lock()
++		cur = cur.Add(d)
++		mu.Unlock()
++	}
++}
++
++func waitForInFlightKey(t *testing.T, c *healthCheckController, p C.Proxy, url string, timeout time.Duration) {
++	t.Helper()
++	key := healthCheckProbeKey{
++		timeout:        timeout,
++		proxy:          proxyDedupID(p),
++		url:            url,
++		expectedStatus: "*",
++	}
++	deadline := time.Now().Add(3 * time.Second)
++	for time.Now().Before(deadline) {
++		c.mu.Lock()
++		_, ok := c.inFlight[key]
++		c.mu.Unlock()
++		if ok {
++			return
++		}
++		time.Sleep(time.Millisecond)
++	}
++	t.Fatalf("timed out waiting for in-flight registration of %s", p.Name())
++}
++
++func assertGlobalProbeCap(t *testing.T, groups, nodesPerGroup int) {
++	t.Helper()
++	withFakeHealthCheckController(t, time.Unix(1_700_000_000, 0), healthCheckGlobalConcurrency)
++
++	totalExpected := groups * nodesPerGroup
++	const wantGlobalCap = 20
++
++	var active atomic.Int32
++	var maxActive atomic.Int32
++	var started atomic.Int32
++	entered := make(chan struct{}, totalExpected)
++	release := make(chan struct{})
++	probeErr := errors.New("probe stopped")
++
++	hcs := make([]*HealthCheck, 0, groups)
++	for g := 0; g < groups; g++ {
++		proxies := make([]C.Proxy, 0, nodesPerGroup)
++		for i := 0; i < nodesPerGroup; i++ {
++			proxies = append(proxies, adapter.NewProxy(&probeTestAdapter{
++				name: fmt.Sprintf("g%d-node%d", g, i),
++				onDial: func(ctx context.Context) (C.Conn, error) {
++					cur := active.Add(1)
++					for {
++						prev := maxActive.Load()
++						if cur <= prev || maxActive.CompareAndSwap(prev, cur) {
++							break
++						}
++					}
++					started.Add(1)
++					entered <- struct{}{}
++					select {
++					case <-release:
++					case <-ctx.Done():
++					}
++					active.Add(-1)
++					return nil, probeErr
++				},
++			}))
++		}
++		hc := NewHealthCheck(proxies, fmt.Sprintf("http://global-%d.invalid/generate_204", g), 5000, 60, false, nil)
++		defer hc.close()
++		hcs = append(hcs, hc)
++	}
++
++	var wg sync.WaitGroup
++	for _, hc := range hcs {
++		hc := hc
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			hc.check()
++		}()
++	}
++
++	for i := 0; i < wantGlobalCap; i++ {
++		select {
++		case <-entered:
++		case <-time.After(3 * time.Second):
++			close(release)
++			t.Fatalf("timed out waiting for %d global probes (started=%d)", wantGlobalCap, started.Load())
++		}
++	}
++
++	select {
++	case <-entered:
++		close(release)
++		t.Fatalf("global probe concurrency exceeded %d (max=%d)", wantGlobalCap, maxActive.Load())
++	case <-time.After(40 * time.Millisecond):
++	}
++
++	if got := active.Load(); got != wantGlobalCap {
++		close(release)
++		t.Fatalf("active concurrent probes = %d, want %d", got, wantGlobalCap)
++	}
++
++	close(release)
++	done := make(chan struct{})
++	go func() {
++		wg.Wait()
++		close(done)
++	}()
++
++	select {
++	case <-done:
++	case <-time.After(3 * time.Second):
++		t.Fatal("timed out waiting for all groups to finish")
++	}
++
++	if got := int(started.Load()); got != totalExpected {
++		t.Fatalf("started probes = %d, want %d", got, totalExpected)
++	}
++	if got := maxActive.Load(); got != wantGlobalCap {
++		t.Fatalf("maxActive = %d, want %d", got, wantGlobalCap)
++	}
++}
++
++func TestHealthCheckControllerDedupInFlightProbes(t *testing.T) {
++	withFakeHealthCheckController(t, time.Unix(1_700_000_000, 0), healthCheckGlobalConcurrency)
++
++	var calls atomic.Int32
++	entered := make(chan struct{}, 4)
++	release := make(chan struct{})
++	probeErr := errors.New("probe error")
++
++	sharedProxy := adapter.NewProxy(&probeTestAdapter{
++		name: "shared-node",
++		onDial: func(ctx context.Context) (C.Conn, error) {
++			calls.Add(1)
++			entered <- struct{}{}
++			select {
++			case <-release:
++			case <-ctx.Done():
++			}
++			return nil, probeErr
++		},
++	})
++
++	hc1 := NewHealthCheck([]C.Proxy{sharedProxy}, "http://dedup.invalid/generate_204", 5000, 60, false, nil)
++	defer hc1.close()
++	hc2 := NewHealthCheck([]C.Proxy{sharedProxy}, "http://dedup.invalid/generate_204", 5000, 60, false, nil)
++	defer hc2.close()
++
++	var wg sync.WaitGroup
++	wg.Add(2)
++	go func() { defer wg.Done(); hc1.check() }()
++	go func() { defer wg.Done(); hc2.check() }()
++
++	select {
++	case <-entered:
++	case <-time.After(3 * time.Second):
++		t.Fatal("timed out waiting for initial probe")
++	}
++
++	select {
++	case <-entered:
++		close(release)
++		t.Fatal("concurrent HealthCheck fired duplicate probe for same (proxy, url)")
++	case <-time.After(30 * time.Millisecond):
++	}
++
++	close(release)
++	wg.Wait()
++
++	if got := calls.Load(); got != 1 {
++		t.Fatalf("dial count = %d, want 1", got)
++	}
++}
++
++func TestHealthCheckControllerFreshWindowAndForcedBypass(t *testing.T) {
++	advance := withFakeHealthCheckController(t, time.Unix(1_700_000_000, 0), healthCheckGlobalConcurrency)
++
++	var calls atomic.Int32
++	sharedProxy := adapter.NewProxy(&probeTestAdapter{
++		name: "node",
++		onDial: func(context.Context) (C.Conn, error) {
++			calls.Add(1)
++			return nil, errors.New("probe")
++		},
++	})
++
++	hc1 := NewHealthCheck([]C.Proxy{sharedProxy}, "http://dedup.invalid/generate_204", 5000, 60, false, nil)
++	defer hc1.close()
++	hc2 := NewHealthCheck([]C.Proxy{sharedProxy}, "http://dedup.invalid/generate_204", 5000, 60, false, nil)
++	defer hc2.close()
++	hcShort := NewHealthCheck([]C.Proxy{sharedProxy}, "http://dedup.invalid/generate_204", 5000, 10, false, nil)
++	defer hcShort.close()
++
++	hc1.check()
++	if calls.Load() != 1 {
++		t.Fatalf("calls = %d, want 1", calls.Load())
++	}
++
++	// Within 15s fresh window: second group skips duplicate auto-check.
++	advance(5 * time.Second)
++	hc2.check()
++	if calls.Load() != 1 {
++		t.Fatalf("calls within fresh window = %d, want 1", calls.Load())
++	}
++
++	// Short interval (10s -> freshWindow = 5s): after 6s (> 5s) short group probes again.
++	advance(time.Second)
++	hcShort.check()
++	if calls.Load() != 2 {
++		t.Fatalf("calls after short interval half-window = %d, want 2", calls.Load())
++	}
++
++	// Forced health check (e.g. onDialFailed / manual provider API) bypasses fresh window.
++	advance(time.Second)
++	hc2.checkForced()
++	if calls.Load() != 3 {
++		t.Fatalf("calls after checkForced = %d, want 3", calls.Load())
++	}
++}
++
++func TestHealthCheckControllerRetriesOnlyOnOwnerCancelAndSeparatesKeys(t *testing.T) {
++	advance := withFakeHealthCheckController(t, time.Unix(1_700_000_000, 0), healthCheckGlobalConcurrency)
++
++	var calls atomic.Int32
++	entered := make(chan struct{}, 4)
++	releaseFirst := make(chan struct{})
++	releaseSecond := make(chan struct{})
++
++	node := adapter.NewProxy(&probeTestAdapter{
++		name: "cancel-node",
++		onDial: func(ctx context.Context) (C.Conn, error) {
++			n := calls.Add(1)
++			entered <- struct{}{}
++			if n == 1 {
++				select {
++				case <-releaseFirst:
++				case <-ctx.Done():
++				}
++			} else {
++				select {
++				case <-releaseSecond:
++				case <-ctx.Done():
++				}
++			}
++			return nil, errors.New("probe")
++		},
++	})
++
++	hc1 := NewHealthCheck([]C.Proxy{node}, "http://cancel.invalid/generate_204", 5000, 60, false, nil)
++	hc2 := NewHealthCheck([]C.Proxy{node}, "http://cancel.invalid/generate_204", 5000, 60, false, nil)
++	defer hc2.close()
++
++	var wg sync.WaitGroup
++	wg.Add(2)
++	go func() { defer wg.Done(); hc1.check() }()
++	select {
++	case <-entered:
++	case <-time.After(3 * time.Second):
++		t.Fatal("timed out waiting for first owner")
++	}
++	go func() { defer wg.Done(); hc2.check() }()
++	time.Sleep(20 * time.Millisecond)
++
++	// Closing owner hc1 cancels its probe; active waiter hc2 must run its own probe.
++	hc1.close()
++
++	select {
++	case <-entered:
++	case <-time.After(3 * time.Second):
++		close(releaseFirst)
++		close(releaseSecond)
++		t.Fatal("waiter hc2 did not retry after owner cancellation")
++	}
++	close(releaseFirst)
++	close(releaseSecond)
++	wg.Wait()
++	if calls.Load() != 2 {
++		t.Fatalf("calls after owner cancel = %d, want 2", calls.Load())
++	}
++
++	// Different URL or different expectedStatus must not be deduplicated against the same node.
++	advance(time.Second)
++	status200, err := utils.NewUnsignedRanges[uint16]("200")
++	if err != nil {
++		t.Fatal(err)
++	}
++	hcDiffStatus := NewHealthCheck([]C.Proxy{node}, "http://cancel.invalid/generate_204", 5000, 60, false, status200)
++	defer hcDiffStatus.close()
++	hcDiffStatus.check()
++	if calls.Load() != 3 {
++		t.Fatalf("calls for distinct expectedStatus = %d, want 3", calls.Load())
++	}
++
++	hcDiffURL := NewHealthCheck([]C.Proxy{node}, "http://other.invalid/generate_204", 5000, 60, false, nil)
++	defer hcDiffURL.close()
++	hcDiffURL.check()
++	if calls.Load() != 4 {
++		t.Fatalf("calls for distinct URL = %d, want 4", calls.Load())
++	}
++}
++
++func TestHealthCheckControllerGlobalLimitSingleGroup(t *testing.T) {
++	assertGlobalProbeCap(t, 1, 25)
++}
++
++func TestHealthCheckControllerGlobalLimitAcrossGroups(t *testing.T) {
++	assertGlobalProbeCap(t, 4, 6)
++}
++
++func TestHealthCheckControllerWaiterBypassAndTimeoutBudget(t *testing.T) {
++	withFakeHealthCheckController(t, time.Unix(1_700_000_000, 0), healthCheckGlobalConcurrency)
++
++	const blockerCount = healthCheckGlobalConcurrency
++	probeErr := errors.New("probe")
++	enteredBlockers := make(chan struct{}, blockerCount)
++	releaseBlockers := make(chan struct{})
++
++	blockers := make([]C.Proxy, 0, blockerCount)
++	for i := 0; i < blockerCount; i++ {
++		blockers = append(blockers, adapter.NewProxy(&probeTestAdapter{
++			name: fmt.Sprintf("blocker-%d", i),
++			onDial: func(ctx context.Context) (C.Conn, error) {
++				enteredBlockers <- struct{}{}
++				select {
++				case <-releaseBlockers:
++				case <-ctx.Done():
++				}
++				return nil, probeErr
++			},
++		}))
++	}
++
++	hcBlock := NewHealthCheck(blockers, "http://sem.invalid/generate_204", 5000, 60, false, nil)
++	defer hcBlock.close()
++
++	var blockWg sync.WaitGroup
++	blockWg.Add(1)
++	go func() {
++		defer blockWg.Done()
++		hcBlock.check()
++	}()
++
++	for i := 0; i < blockerCount; i++ {
++		select {
++		case <-enteredBlockers:
++		case <-time.After(3 * time.Second):
++			close(releaseBlockers)
++			t.Fatal("timed out filling global semaphore slots")
++		}
++	}
++
++	// An in-flight waiter sharing a blocker proxy must not need an extra semaphore slot.
++	var waiterWg sync.WaitGroup
++	hcCoalesced := NewHealthCheck([]C.Proxy{blockers[0]}, "http://sem.invalid/generate_204", 5000, 60, false, nil)
++	defer hcCoalesced.close()
++	waiterWg.Add(1)
++	go func() {
++		defer waiterWg.Done()
++		hcCoalesced.check()
++	}()
++
++	// A queued probe with a short timeout waits on semaphore without burning its timeout budget.
++	var queuedCalls atomic.Int32
++	var entryCtxErr atomic.Value
++	queuedProxy := adapter.NewProxy(&probeTestAdapter{
++		name: "queued-node",
++		onDial: func(ctx context.Context) (C.Conn, error) {
++			queuedCalls.Add(1)
++			if err := ctx.Err(); err != nil {
++				entryCtxErr.Store(err)
++			}
++			return nil, probeErr
++		},
++	})
++	hcShort := NewHealthCheck([]C.Proxy{queuedProxy}, "http://queued.invalid/generate_204", 60, 60, false, nil)
++	defer hcShort.close()
++	waiterWg.Add(1)
++	go func() {
++		defer waiterWg.Done()
++		hcShort.check()
++	}()
++
++	// Hold all 20 slots longer than hcShort.timeout (60ms) before releasing.
++	time.Sleep(110 * time.Millisecond)
++	close(releaseBlockers)
++	blockWg.Wait()
++	waiterWg.Wait()
++
++	if queuedCalls.Load() != 1 {
++		t.Fatalf("queued probe calls = %d, want 1", queuedCalls.Load())
++	}
++	if err := entryCtxErr.Load(); err != nil {
++		t.Fatalf("queued probe entered URLTest with expired ctx: %v", err)
++	}
++}
++
++func TestHealthCheckControllerCancelQueuedOwnerAllowsWaiterRetry(t *testing.T) {
++	withFakeHealthCheckController(t, time.Unix(1_700_000_000, 0), 1)
++
++	probeErr := errors.New("probe")
++	blockerEntered := make(chan struct{}, 1)
++	releaseBlocker := make(chan struct{})
++	blocker := adapter.NewProxy(&probeTestAdapter{
++		name: "single-slot-blocker",
++		onDial: func(ctx context.Context) (C.Conn, error) {
++			blockerEntered <- struct{}{}
++			select {
++			case <-releaseBlocker:
++			case <-ctx.Done():
++			}
++			return nil, probeErr
++		},
++	})
++
++	hcBlocker := NewHealthCheck([]C.Proxy{blocker}, "http://slot.invalid/generate_204", 5000, 60, false, nil)
++	defer hcBlocker.close()
++	var blockerWg sync.WaitGroup
++	blockerWg.Add(1)
++	go func() {
++		defer blockerWg.Done()
++		hcBlocker.check()
++	}()
++
++	select {
++	case <-blockerEntered:
++	case <-time.After(3 * time.Second):
++		close(releaseBlocker)
++		t.Fatal("timed out waiting for blocker to occupy slot")
++	}
++
++	var calls atomic.Int32
++	shared := adapter.NewProxy(&probeTestAdapter{
++		name: "queued-shared",
++		onDial: func(ctx context.Context) (C.Conn, error) {
++			calls.Add(1)
++			return nil, probeErr
++		},
++	})
++	testURL := "http://queued-shared.invalid/generate_204"
++	hcOwner := NewHealthCheck([]C.Proxy{shared}, testURL, 5000, 60, false, nil)
++	hcWaiter := NewHealthCheck([]C.Proxy{shared}, testURL, 5000, 60, false, nil)
++	defer hcWaiter.close()
++
++	ownerDone := make(chan struct{})
++	go func() {
++		defer close(ownerDone)
++		hcOwner.check()
++	}()
++	waitForInFlightKey(t, globalHealthCheckController, shared, testURL, hcOwner.timeout)
++
++	var waiterWg sync.WaitGroup
++	waiterWg.Add(1)
++	go func() {
++		defer waiterWg.Done()
++		hcWaiter.check()
++	}()
++	time.Sleep(20 * time.Millisecond)
++
++	// Canceling the queued owner must unblock it immediately and hand off probing to hcWaiter.
++	hcOwner.close()
++	select {
++	case <-ownerDone:
++	case <-time.After(2 * time.Second):
++		close(releaseBlocker)
++		t.Fatal("queued hcOwner did not exit promptly after close")
++	}
++	if calls.Load() != 0 {
++		close(releaseBlocker)
++		t.Fatalf("canceled queued owner unexpectedly dialed proxy (%d calls)", calls.Load())
++	}
++
++	close(releaseBlocker)
++	blockerWg.Wait()
++	waiterWg.Wait()
++
++	if got := calls.Load(); got != 1 {
++		t.Fatalf("waiter probe calls = %d, want 1", got)
++	}
++}
++
++type budgetProbe struct {
++	C.Proxy
++	started chan struct{}
++	release chan struct{}
++}
++
++func (p *budgetProbe) URLTest(ctx context.Context, url string, status utils.IntRanges[uint16]) (uint16, error) {
++	p.started <- struct{}{}
++	select {
++	case <-p.release:
++		return 1, nil
++	case <-ctx.Done():
++		return 0, ctx.Err()
++	}
++}
++
++func TestProbeTimeoutSeparatesFlights(t *testing.T) {
++	c := newHealthCheckController(time.Now, nil)
++	p := &budgetProbe{started: make(chan struct{}, 2), release: make(chan struct{})}
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	done := make(chan bool, 2)
++	run := func(timeout time.Duration) { done <- c.run(ctx, timeout, p, "probe", nil, time.Second, false, nil) }
++	go run(time.Hour)
++	<-p.started
++	go run(2 * time.Hour)
++	select {
++	case <-p.started:
++	case <-time.After(time.Second):
++		t.Fatal("distinct timeouts shared a flight")
++	}
++	close(p.release)
++	if !<-done || !<-done {
++		t.Fatal("expected both probes to execute")
++	}
++}
++
++func TestTimedOutProbeDoesNotSuppressLongerRetry(t *testing.T) {
++	c := newHealthCheckController(time.Now, nil)
++	p := &budgetProbe{started: make(chan struct{}, 2), release: make(chan struct{})}
++	ctx := context.Background()
++	if !c.run(ctx, time.Millisecond, p, "probe", nil, time.Second, false, nil) {
++		t.Fatal("short probe skipped")
++	}
++	close(p.release)
++	if !c.run(ctx, time.Second, p, "probe", nil, time.Second, false, nil) {
++		t.Fatal("short timeout suppressed longer retry")
++	}
++}
++
++func TestRecentProbeExpiresWhileIdle(t *testing.T) {
++	var offset atomic.Int64
++	c := newHealthCheckController(func() time.Time { return time.Now().Add(time.Duration(offset.Load())) }, nil)
++	p := &budgetProbe{started: make(chan struct{}, 1), release: make(chan struct{})}
++	close(p.release)
++	c.run(context.Background(), time.Second, p, "probe", nil, time.Second, false, nil)
++	c.mu.Lock()
++	if len(c.recent) != 1 || c.expiryTimer == nil {
++		c.mu.Unlock()
++		t.Fatal("missing cached probe or expiry timer")
++	}
++	offset.Store(int64(healthCheckMaxFreshWindow))
++	c.expiryTimer.Reset(time.Millisecond)
++	c.mu.Unlock()
++	deadline := time.Now().Add(time.Second)
++	for time.Now().Before(deadline) {
++		c.mu.Lock()
++		empty := len(c.recent) == 0 && c.expiryTimer == nil
++		c.mu.Unlock()
++		if empty {
++			return
++		}
++		time.Sleep(time.Millisecond)
++	}
++	t.Fatal("idle controller retained expired proxy")
++}
+diff --git a/adapter/provider/provider.go b/adapter/provider/provider.go
+index 4445a9a..d2e9f35 100644
+--- a/adapter/provider/provider.go
++++ b/adapter/provider/provider.go
+@@ -70,7 +70,7 @@ func (bp *baseProvider) Initial() error {
+ }
+ 
+ func (bp *baseProvider) HealthCheck() {
+-	bp.healthCheck.check()
++	bp.healthCheck.checkForced()
+ }
+ 
+ func (bp *baseProvider) Type() P.ProviderType {

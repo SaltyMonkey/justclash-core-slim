@@ -1,0 +1,548 @@
+Support Last-Modified and guard the ETag toggle.
+
+Extend cachefile.EtagWithHash with LastModified (backwards-compatible with
+existing msgpack cache entries), send If-Modified-Since alongside If-None-Match
+when a cached validator matches the stored hash, refresh rotated validators
+on 304 without redundant writes when unchanged, skip persisting empty ETag and
+Last-Modified headers, and guard the global etag toggle with atomic.Bool.
+
+diff --git a/component/profile/cachefile/etag.go b/component/profile/cachefile/etag.go
+index 028fe50..9f548ae 100644
+--- a/component/profile/cachefile/etag.go
++++ b/component/profile/cachefile/etag.go
+@@ -11,9 +11,10 @@ import (
+ )
+ 
+ type EtagWithHash struct {
+-	Hash utils.HashType
+-	ETag string
+-	Time time.Time
++	Hash         utils.HashType
++	ETag         string
++	LastModified string
++	Time         time.Time
+ }
+ 
+ func (c *CacheFile) SetETagWithHash(url string, etagWithHash EtagWithHash) {
+diff --git a/component/profile/cachefile/etag_test.go b/component/profile/cachefile/etag_test.go
+new file mode 100644
+index 0000000..fc327ea
+--- /dev/null
++++ b/component/profile/cachefile/etag_test.go
+@@ -0,0 +1,75 @@
++package cachefile
++
++import (
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/common/utils"
++
++	"github.com/metacubex/bbolt"
++	"github.com/vmihailenco/msgpack/v5"
++)
++
++type legacyEtagWithHash struct {
++	Hash utils.HashType
++	ETag string
++	Time time.Time
++}
++
++func openTestETagCache(t *testing.T) *CacheFile {
++	t.Helper()
++	db, err := bbolt.Open(filepath.Join(t.TempDir(), "etag.db"), 0o600, &bbolt.Options{NoStatistics: true})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() {
++		if err := db.Close(); err != nil {
++			t.Error(err)
++		}
++	})
++	return &CacheFile{DB: db}
++}
++
++func TestEtagWithHashStoresLastModifiedAndDecodesLegacyEntries(t *testing.T) {
++	cf := openTestETagCache(t)
++	now := time.Unix(1_700_000_000, 0).UTC()
++	hash := utils.MakeHash([]byte("provider-body"))
++
++	want := EtagWithHash{
++		Hash:         hash,
++		ETag:         `"v1"`,
++		LastModified: "Wed, 21 Oct 2015 07:28:00 GMT",
++		Time:         now,
++	}
++	cf.SetETagWithHash("https://example.com/list.yaml", want)
++
++	got := cf.GetETagWithHash("https://example.com/list.yaml")
++	if !got.Hash.Equal(want.Hash) || got.ETag != want.ETag || got.LastModified != want.LastModified || !got.Time.Equal(want.Time) {
++		t.Fatalf("got = %+v, want %+v", got, want)
++	}
++
++	// Ensure entries persisted before LastModified existed decode cleanly with empty LastModified.
++	legacyBytes, err := msgpack.Marshal(legacyEtagWithHash{
++		Hash: hash,
++		ETag: `"legacy-tag"`,
++		Time: now,
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := cf.DB.Update(func(tx *bbolt.Tx) error {
++		b, err := tx.CreateBucketIfNotExists(bucketETag)
++		if err != nil {
++			return err
++		}
++		return b.Put([]byte("https://example.com/legacy.yaml"), legacyBytes)
++	}); err != nil {
++		t.Fatal(err)
++	}
++
++	gotLegacy := cf.GetETagWithHash("https://example.com/legacy.yaml")
++	if !gotLegacy.Hash.Equal(hash) || gotLegacy.ETag != `"legacy-tag"` || gotLegacy.LastModified != "" {
++		t.Fatalf("legacy decode = %+v", gotLegacy)
++	}
++}
+diff --git a/component/resource/vehicle.go b/component/resource/vehicle.go
+index 024eefa..8f79832 100644
+--- a/component/resource/vehicle.go
++++ b/component/resource/vehicle.go
+@@ -8,6 +8,8 @@ import (
+ 	"math"
+ 	"os"
+ 	"path/filepath"
++	"strings"
++	"sync/atomic"
+ 	"time"
+ 
+ 	"github.com/metacubex/mihomo/common/utils"
+@@ -25,16 +27,14 @@ const (
+ 	dirMode  os.FileMode = 0o755
+ )
+ 
+-var (
+-	etag = false
+-)
++var etag atomic.Bool
+ 
+ func ETag() bool {
+-	return etag
++	return etag.Load()
+ }
+ 
+ func SetETag(b bool) {
+-	etag = b
++	etag.Store(b)
+ }
+ 
+ func safeWrite(path string, buf []byte) error {
+@@ -86,6 +86,11 @@ func NewFileVehicle(path string) *FileVehicle {
+ 	return &FileVehicle{path: path}
+ }
+ 
++type etagCacheStore interface {
++	GetETagWithHash(key string) cachefile.EtagWithHash
++	SetETagWithHash(url string, etagWithHash cachefile.EtagWithHash)
++}
++
+ type HTTPVehicle struct {
+ 	url       string
+ 	path      string
+@@ -95,6 +100,8 @@ type HTTPVehicle struct {
+ 	sizeLimit int64
+ 	inRead    func(response *http.Response)
+ 	provider  P.ProxyProvider
++	etagStore etagCacheStore
++	doRequest func(ctx context.Context, url, method string, header map[string][]string, body io.Reader, options ...mihomoHttp.Option) (*http.Response, error)
+ }
+ 
+ type intervalStatusError string
+@@ -127,24 +134,81 @@ func (h *HTTPVehicle) SetInRead(fn func(response *http.Response)) {
+ 	h.inRead = fn
+ }
+ 
++func (h *HTTPVehicle) validatorStore() etagCacheStore {
++	if h.etagStore != nil {
++		return h.etagStore
++	}
++	return cachefile.Cache()
++}
++
++func (h *HTTPVehicle) request(ctx context.Context, header http.Header) (*http.Response, error) {
++	if h.doRequest != nil {
++		return h.doRequest(ctx, h.url, http.MethodGet, header, nil, mihomoHttp.WithSpecialProxy(h.proxy))
++	}
++	return mihomoHttp.HttpRequest(ctx, h.url, http.MethodGet, header, nil, mihomoHttp.WithSpecialProxy(h.proxy))
++}
++
++func (h *HTTPVehicle) withConditionalHeaders(header http.Header, cached cachefile.EtagWithHash, oldHash utils.HashType) (http.Header, bool) {
++	if !oldHash.IsValid() || !oldHash.Equal(cached.Hash) {
++		return header, false
++	}
++	if cached.ETag == "" && cached.LastModified == "" {
++		return header, false
++	}
++
++	var next http.Header
++	if header == nil {
++		next = http.Header{}
++	} else {
++		next = header.Clone()
++	}
++	if cached.ETag != "" {
++		next.Set("If-None-Match", cached.ETag)
++	}
++	if cached.LastModified != "" {
++		next.Set("If-Modified-Since", cached.LastModified)
++	}
++	return next, true
++}
++
++func (h *HTTPVehicle) updateValidators(resp *http.Response, hash utils.HashType, prev cachefile.EtagWithHash, is304 bool) {
++	respETag := strings.TrimSpace(resp.Header.Get("ETag"))
++	respLastMod := strings.TrimSpace(resp.Header.Get("Last-Modified"))
++
++	if is304 {
++		if respETag == "" {
++			respETag = prev.ETag
++		}
++		if respLastMod == "" {
++			respLastMod = prev.LastModified
++		}
++		if respETag == prev.ETag && respLastMod == prev.LastModified {
++			return
++		}
++	} else if respETag == "" && respLastMod == "" {
++		return
++	}
++
++	h.validatorStore().SetETagWithHash(h.url, cachefile.EtagWithHash{
++		Hash:         hash,
++		ETag:         respETag,
++		LastModified: respLastMod,
++		Time:         time.Now(),
++	})
++}
++
+ func (h *HTTPVehicle) Read(ctx context.Context, oldHash utils.HashType) (buf []byte, hash utils.HashType, err error) {
+ 	ctx, cancel := context.WithTimeout(ctx, h.timeout)
+ 	defer cancel()
++	etagEnabled := etag.Load()
+ 	header := h.header
+-	setIfNoneMatch := false
+-	if etag && oldHash.IsValid() {
+-		etagWithHash := cachefile.Cache().GetETagWithHash(h.url)
+-		if oldHash.Equal(etagWithHash.Hash) && etagWithHash.ETag != "" {
+-			if header == nil {
+-				header = http.Header{}
+-			} else {
+-				header = header.Clone()
+-			}
+-			header.Set("If-None-Match", etagWithHash.ETag)
+-			setIfNoneMatch = true
+-		}
++	var cached cachefile.EtagWithHash
++	sentConditional := false
++	if etagEnabled && oldHash.IsValid() {
++		cached = h.validatorStore().GetETagWithHash(h.url)
++		header, sentConditional = h.withConditionalHeaders(header, cached, oldHash)
+ 	}
+-	resp, err := mihomoHttp.HttpRequest(ctx, h.url, http.MethodGet, header, nil, mihomoHttp.WithSpecialProxy(h.proxy))
++	resp, err := h.request(ctx, header)
+ 	if err != nil {
+ 		return
+ 	}
+@@ -155,7 +219,10 @@ func (h *HTTPVehicle) Read(ctx context.Context, oldHash utils.HashType) (buf []b
+ 	}
+ 
+ 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+-		if setIfNoneMatch && resp.StatusCode == http.StatusNotModified {
++		if sentConditional && resp.StatusCode == http.StatusNotModified {
++			if etagEnabled {
++				h.updateValidators(resp, oldHash, cached, true)
++			}
+ 			return nil, oldHash, nil
+ 		}
+ 		switch resp.StatusCode {
+@@ -178,12 +245,8 @@ func (h *HTTPVehicle) Read(ctx context.Context, oldHash utils.HashType) (buf []b
+ 		return nil, hash, fmt.Errorf("provider response exceeds size-limit of %d bytes", h.sizeLimit)
+ 	}
+ 	hash = utils.MakeHash(buf)
+-	if etag {
+-		cachefile.Cache().SetETagWithHash(h.url, cachefile.EtagWithHash{
+-			Hash: hash,
+-			ETag: resp.Header.Get("ETag"),
+-			Time: time.Now(),
+-		})
++	if etagEnabled {
++		h.updateValidators(resp, hash, cached, false)
+ 	}
+ 	return
+ }
+diff --git a/component/resource/vehicle_validators_test.go b/component/resource/vehicle_validators_test.go
+new file mode 100644
+index 0000000..6adbba7
+--- /dev/null
++++ b/component/resource/vehicle_validators_test.go
+@@ -0,0 +1,259 @@
++package resource
++
++import (
++	"context"
++	"io"
++	"path/filepath"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/common/utils"
++	mihomoHttp "github.com/metacubex/mihomo/component/http"
++	"github.com/metacubex/mihomo/component/profile/cachefile"
++
++	"github.com/metacubex/http"
++)
++
++type memoryETagStore struct {
++	mu      sync.Mutex
++	entries map[string]cachefile.EtagWithHash
++	writes  atomic.Int32
++}
++
++func newMemoryETagStore() *memoryETagStore {
++	return &memoryETagStore{entries: make(map[string]cachefile.EtagWithHash)}
++}
++
++func (s *memoryETagStore) GetETagWithHash(key string) cachefile.EtagWithHash {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	return s.entries[key]
++}
++
++func (s *memoryETagStore) SetETagWithHash(url string, v cachefile.EtagWithHash) {
++	s.writes.Add(1)
++	s.mu.Lock()
++	s.entries[url] = v
++	s.mu.Unlock()
++}
++
++func makeStubHTTPResp(status int, headers map[string]string, body string) *http.Response {
++	h := make(http.Header)
++	for k, v := range headers {
++		h.Set(k, v)
++	}
++	return &http.Response{
++		StatusCode: status,
++		Status:     http.StatusText(status),
++		Header:     h,
++		Body:       io.NopCloser(strings.NewReader(body)),
++	}
++}
++
++func TestHTTPVehicleConditionalValidators(t *testing.T) {
++	prevETag := ETag()
++	SetETag(true)
++	t.Cleanup(func() { SetETag(prevETag) })
++
++	const reqURL = "https://example.com/rules.yaml"
++	const payload = "DOMAIN-SUFFIX,example.com\n"
++	wantHash := utils.MakeHash([]byte(payload))
++
++	t.Run("etag only", func(t *testing.T) {
++		store := newMemoryETagStore()
++		var seenHeaders []http.Header
++		step := 0
++
++		v := NewHTTPVehicle(reqURL, filepath.Join(t.TempDir(), "rules.yaml"), "", nil, time.Second, 0)
++		v.etagStore = store
++		v.doRequest = func(_ context.Context, _ string, _ string, header map[string][]string, _ io.Reader, _ ...mihomoHttp.Option) (*http.Response, error) {
++			seenHeaders = append(seenHeaders, http.Header(header).Clone())
++			step++
++			if step == 1 {
++				return makeStubHTTPResp(http.StatusOK, map[string]string{"ETag": `"v1"`}, payload), nil
++			}
++			return makeStubHTTPResp(http.StatusNotModified, nil, ""), nil
++		}
++
++		buf, hash, err := v.Read(context.Background(), utils.HashType{})
++		if err != nil || string(buf) != payload || !hash.Equal(wantHash) {
++			t.Fatalf("first read = (%q, %v, %v)", buf, hash, err)
++		}
++		if store.writes.Load() != 1 {
++			t.Fatalf("writes after 200 = %d, want 1", store.writes.Load())
++		}
++
++		buf, hash, err = v.Read(context.Background(), wantHash)
++		if err != nil || buf != nil || !hash.Equal(wantHash) {
++			t.Fatalf("304 read = (%v, %v, %v), want (nil, oldHash, nil)", buf, hash, err)
++		}
++		if got := seenHeaders[1].Get("If-None-Match"); got != `"v1"` {
++			t.Fatalf("If-None-Match = %q, want %q", got, `"v1"`)
++		}
++		if got := seenHeaders[1].Get("If-Modified-Since"); got != "" {
++			t.Fatalf("unexpected If-Modified-Since = %q", got)
++		}
++		if store.writes.Load() != 1 {
++			t.Fatalf("unchanged 304 performed redundant cache writes: %d", store.writes.Load())
++		}
++	})
++
++	t.Run("last-modified only", func(t *testing.T) {
++		const lastMod = "Wed, 21 Oct 2015 07:28:00 GMT"
++		store := newMemoryETagStore()
++		var seenHeaders []http.Header
++		step := 0
++
++		v := NewHTTPVehicle(reqURL, filepath.Join(t.TempDir(), "rules.yaml"), "", http.Header{"X-Custom": {"ok"}}, time.Second, 0)
++		v.etagStore = store
++		v.doRequest = func(_ context.Context, _ string, _ string, header map[string][]string, _ io.Reader, _ ...mihomoHttp.Option) (*http.Response, error) {
++			seenHeaders = append(seenHeaders, http.Header(header).Clone())
++			step++
++			if step == 1 {
++				return makeStubHTTPResp(http.StatusOK, map[string]string{"Last-Modified": lastMod}, payload), nil
++			}
++			return makeStubHTTPResp(http.StatusNotModified, nil, ""), nil
++		}
++
++		_, hash, err := v.Read(context.Background(), utils.HashType{})
++		if err != nil || !hash.Equal(wantHash) {
++			t.Fatalf("first read failed: %v", err)
++		}
++		cached := store.GetETagWithHash(reqURL)
++		if cached.ETag != "" || cached.LastModified != lastMod {
++			t.Fatalf("cached = %+v, want empty ETag and LastModified=%q", cached, lastMod)
++		}
++
++		buf, hash304, err := v.Read(context.Background(), wantHash)
++		if err != nil || buf != nil || !hash304.Equal(wantHash) {
++			t.Fatalf("304 read = (%v, %v, %v)", buf, hash304, err)
++		}
++		if got := seenHeaders[1].Get("If-Modified-Since"); got != lastMod {
++			t.Fatalf("If-Modified-Since = %q, want %q", got, lastMod)
++		}
++		if got := seenHeaders[1].Get("If-None-Match"); got != "" {
++			t.Fatalf("unexpected If-None-Match = %q", got)
++		}
++		if got := seenHeaders[1].Get("X-Custom"); got != "ok" {
++			t.Fatalf("custom header lost: %q", got)
++		}
++		// Ensure base h.header was not mutated with conditional headers.
++		if v.header.Get("If-Modified-Since") != "" {
++			t.Fatal("vehicle base header was mutated")
++		}
++	})
++
++	t.Run("both validators, 304 rotation, and hash mismatch", func(t *testing.T) {
++		const lm1 = "Wed, 21 Oct 2015 07:28:00 GMT"
++		const lm2 = "Thu, 22 Oct 2015 07:28:00 GMT"
++		store := newMemoryETagStore()
++		var lastReqHeader http.Header
++		step := 0
++
++		v := NewHTTPVehicle(reqURL, filepath.Join(t.TempDir(), "rules.yaml"), "", nil, time.Second, 0)
++		v.etagStore = store
++		v.doRequest = func(_ context.Context, _ string, _ string, header map[string][]string, _ io.Reader, _ ...mihomoHttp.Option) (*http.Response, error) {
++			lastReqHeader = http.Header(header).Clone()
++			step++
++			switch step {
++			case 1:
++				return makeStubHTTPResp(http.StatusOK, map[string]string{"ETag": `"v1"`, "Last-Modified": lm1}, payload), nil
++			case 2:
++				return makeStubHTTPResp(http.StatusNotModified, map[string]string{"ETag": `"v2"`, "Last-Modified": lm2}, ""), nil
++			default:
++				return makeStubHTTPResp(http.StatusOK, map[string]string{"ETag": `"v3"`}, "updated\n"), nil
++			}
++		}
++
++		_, _, err := v.Read(context.Background(), utils.HashType{})
++		if err != nil {
++			t.Fatal(err)
++		}
++		_, _, err = v.Read(context.Background(), wantHash)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if lastReqHeader.Get("If-None-Match") != `"v1"` || lastReqHeader.Get("If-Modified-Since") != lm1 {
++			t.Fatalf("conditional headers = %v", lastReqHeader)
++		}
++		rotated := store.GetETagWithHash(reqURL)
++		if rotated.ETag != `"v2"` || rotated.LastModified != lm2 || store.writes.Load() != 2 {
++			t.Fatalf("rotated = %+v, writes=%d", rotated, store.writes.Load())
++		}
++
++		// Mismatched hash must NOT send cached conditional headers.
++		otherHash := utils.MakeHash([]byte("different"))
++		_, _, err = v.Read(context.Background(), otherHash)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if lastReqHeader.Get("If-None-Match") != "" || lastReqHeader.Get("If-Modified-Since") != "" {
++			t.Fatalf("mismatched hash still sent conditional headers: %v", lastReqHeader)
++		}
++	})
++
++	t.Run("empty validators do not write to cache", func(t *testing.T) {
++		store := newMemoryETagStore()
++		v := NewHTTPVehicle(reqURL, filepath.Join(t.TempDir(), "rules.yaml"), "", nil, time.Second, 0)
++		v.etagStore = store
++		v.doRequest = func(_ context.Context, _ string, _ string, _ map[string][]string, _ io.Reader, _ ...mihomoHttp.Option) (*http.Response, error) {
++			return makeStubHTTPResp(http.StatusOK, map[string]string{"ETag": "   ", "Last-Modified": ""}, payload), nil
++		}
++
++		buf, hash, err := v.Read(context.Background(), utils.HashType{})
++		if err != nil || string(buf) != payload || !hash.Equal(wantHash) {
++			t.Fatalf("read = (%q, %v, %v)", buf, hash, err)
++		}
++		if got := store.writes.Load(); got != 0 {
++			t.Fatalf("empty validator caused %d cache writes, want 0", got)
++		}
++	})
++
++	t.Run("unrequested 304 is not treated as cache hit", func(t *testing.T) {
++		store := newMemoryETagStore()
++		v := NewHTTPVehicle(reqURL, filepath.Join(t.TempDir(), "rules.yaml"), "", nil, time.Second, 0)
++		v.etagStore = store
++		v.doRequest = func(_ context.Context, _ string, _ string, _ map[string][]string, _ io.Reader, _ ...mihomoHttp.Option) (*http.Response, error) {
++			return makeStubHTTPResp(http.StatusNotModified, nil, ""), nil
++		}
++
++		if _, _, err := v.Read(context.Background(), wantHash); err == nil {
++			t.Fatal("expected error for unexpected 304 without conditional request")
++		}
++	})
++}
++
++func TestHTTPVehicleETagFlagConcurrentAccess(t *testing.T) {
++	prevETag := ETag()
++	t.Cleanup(func() { SetETag(prevETag) })
++
++	store := newMemoryETagStore()
++	v := NewHTTPVehicle("https://example.com/list.yaml", filepath.Join(t.TempDir(), "list.yaml"), "", nil, time.Second, 0)
++	v.etagStore = store
++	v.doRequest = func(_ context.Context, _ string, _ string, _ map[string][]string, _ io.Reader, _ ...mihomoHttp.Option) (*http.Response, error) {
++		return makeStubHTTPResp(http.StatusOK, map[string]string{"Last-Modified": "Wed, 21 Oct 2015 07:28:00 GMT"}, "ok\n"), nil
++	}
++
++	hash := utils.MakeHash([]byte("ok\n"))
++	var wg sync.WaitGroup
++	wg.Add(2)
++	go func() {
++		defer wg.Done()
++		for i := 0; i < 200; i++ {
++			SetETag(i%2 == 0)
++			_ = ETag()
++		}
++	}()
++	go func() {
++		defer wg.Done()
++		for i := 0; i < 100; i++ {
++			if _, _, err := v.Read(context.Background(), hash); err != nil {
++				t.Errorf("Read err: %v", err)
++			}
++		}
++	}()
++	wg.Wait()
++}

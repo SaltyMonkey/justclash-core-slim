@@ -1,0 +1,369 @@
+Reject failed or oversized UI downloads and cap extracted archive entries.
+
+Require HTTP 2xx status codes in downloadForBytes, reject responses larger
+than the 48 MiB archive limit via Content-Length and bounded reads, and
+abort zip/tar.gz extraction when an archive contains more than 10,000 entries.
+
+diff --git a/component/updater/update_ui.go b/component/updater/update_ui.go
+index 878adc1..368ad1b 100644
+--- a/component/updater/update_ui.go
++++ b/component/updater/update_ui.go
+@@ -46,6 +46,20 @@ func (t compressionType) String() string {
+ 	}
+ }
+ 
++const (
++	// maxUIArchiveSize caps the downloaded UI archive buffered in memory.
++	maxUIArchiveSize int64 = 48 << 20
++	// maxUIEntries caps the number of archive entries during extraction.
++	maxUIEntries = 10000
++)
++
++func checkArchiveEntries(count int) error {
++	if count > maxUIEntries {
++		return fmt.Errorf("archive has more than %d entries", maxUIEntries)
++	}
++	return nil
++}
++
+ var DefaultUiUpdater = &UIUpdater{}
+ 
+ func NewUiUpdater(externalUI, externalUIURL, externalUIName string) *UIUpdater {
+@@ -113,7 +132,7 @@ func detectFileType(data []byte) compressionType {
+ }
+ 
+ func (u *UIUpdater) downloadUI() error {
+-	data, err := downloadForBytes(u.externalUIURL)
++	data, err := downloadForBytes(u.externalUIURL, maxUIArchiveSize)
+ 	if err != nil {
+ 		return fmt.Errorf("can't download file: %w", err)
+ 	}
+@@ -167,6 +181,9 @@ func unzip(data []byte, dest string) error {
+ 
+ 	// check whether or not only exists singleRoot dir
+ 
++	if err := checkArchiveEntries(len(r.File)); err != nil {
++		return err
++	}
+ 	for _, f := range r.File {
+ 		fpath := filepath.Join(dest, f.Name)
+ 
+@@ -211,6 +228,7 @@ func untgz(data []byte, dest string) error {
+ 
+ 	tr := tar.NewReader(gzr)
+ 
++	entries := 0
+ 	for {
+ 		header, err := tr.Next()
+ 		if err == io.EOF {
+@@ -219,6 +237,10 @@ func untgz(data []byte, dest string) error {
+ 		if err != nil {
+ 			return err
+ 		}
++		entries++
++		if err := checkArchiveEntries(entries); err != nil {
++			return err
++		}
+ 
+ 		fpath := filepath.Join(dest, header.Name)
+ 
+diff --git a/component/updater/update_ui_test.go b/component/updater/update_ui_test.go
+new file mode 100644
+index 0000000..b16d202
+--- /dev/null
++++ b/component/updater/update_ui_test.go
+@@ -0,0 +1,239 @@
++package updater
++
++import (
++	"archive/tar"
++	"archive/zip"
++	"bytes"
++	"compress/gzip"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++func buildTestZipArchive(t *testing.T, count int, body []byte) []byte {
++	t.Helper()
++	var buf bytes.Buffer
++	zw := zip.NewWriter(&buf)
++	for i := 0; i < count; i++ {
++		w, err := zw.Create(fmt.Sprintf("ui/file-%05d.txt", i))
++		if err != nil {
++			t.Fatal(err)
++		}
++		if len(body) > 0 && i == 0 {
++			if _, err := w.Write(body); err != nil {
++				t.Fatal(err)
++			}
++		}
++	}
++	if err := zw.Close(); err != nil {
++		t.Fatal(err)
++	}
++	return buf.Bytes()
++}
++
++func buildTestTarGzArchive(t *testing.T, count int, body []byte) []byte {
++	t.Helper()
++	var buf bytes.Buffer
++	gw := gzip.NewWriter(&buf)
++	tw := tar.NewWriter(gw)
++	for i := 0; i < count; i++ {
++		content := []byte(nil)
++		if i == 0 {
++			content = body
++		}
++		if err := tw.WriteHeader(&tar.Header{
++			Name:     fmt.Sprintf("ui/file-%05d.txt", i),
++			Mode:     0o644,
++			Size:     int64(len(content)),
++			Typeflag: tar.TypeReg,
++		}); err != nil {
++			t.Fatal(err)
++		}
++		if len(content) > 0 {
++			if _, err := tw.Write(content); err != nil {
++				t.Fatal(err)
++			}
++		}
++	}
++	if err := tw.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if err := gw.Close(); err != nil {
++		t.Fatal(err)
++	}
++	return buf.Bytes()
++}
++
++func TestDownloadForBytesChecksStatusAndLimit(t *testing.T) {
++	t.Run("rejects non-2xx responses", func(t *testing.T) {
++		for _, status := range []int{http.StatusNotFound, http.StatusTooManyRequests, http.StatusBadGateway} {
++			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++				w.WriteHeader(status)
++				_, _ = w.Write([]byte("<html>error page</html>"))
++			}))
++			t.Cleanup(srv.Close)
++
++			_, err := downloadForBytes(srv.URL, maxUIArchiveSize)
++			want := fmt.Sprintf("%d %s", status, http.StatusText(status))
++			if err == nil || !strings.Contains(err.Error(), want) {
++				t.Fatalf("status %d err = %v, want substring %q", status, err, want)
++			}
++		}
++	})
++
++	t.Run("rejects content-length above limit before reading body", func(t *testing.T) {
++		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++			w.Header().Set("Content-Length", "1024")
++			w.WriteHeader(http.StatusOK)
++			_, _ = w.Write(bytes.Repeat([]byte("a"), 1024))
++		}))
++		t.Cleanup(srv.Close)
++
++		_, err := downloadForBytes(srv.URL, 16)
++		if err == nil || !strings.Contains(err.Error(), "exceeds size limit") {
++			t.Fatalf("expected size limit error, got %v", err)
++		}
++	})
++
++	t.Run("accepts exact limit and rejects overflow without content-length", func(t *testing.T) {
++		payload := []byte("0123456789abcdef")
++		for _, tc := range []struct {
++			name   string
++			body   []byte
++			limit  int64
++			reject bool
++		}{
++			{name: "exact fit", body: payload, limit: int64(len(payload))},
++			{name: "one byte over", body: append(append([]byte{}, payload...), 'x'), limit: int64(len(payload)), reject: true},
++		} {
++			t.Run(tc.name, func(t *testing.T) {
++				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++					w.WriteHeader(http.StatusOK)
++					_, _ = w.Write(tc.body)
++					if fl, ok := w.(http.Flusher); ok {
++						fl.Flush()
++					}
++				}))
++				t.Cleanup(srv.Close)
++
++				got, err := downloadForBytes(srv.URL, tc.limit)
++				if tc.reject {
++					if err == nil || !strings.Contains(err.Error(), "exceeds size limit") {
++						t.Fatalf("expected size limit error, got %v", err)
++					}
++					return
++				}
++				if err != nil || !bytes.Equal(got, tc.body) {
++					t.Fatalf("got (%q, %v), want %q", got, err, tc.body)
++				}
++			})
++		}
++	})
++}
++
++func TestUIUpdaterLimitsAndPreservesExistingUI(t *testing.T) {
++	if maxUIArchiveSize != 48<<20 {
++		t.Fatalf("maxUIArchiveSize = %d, want %d", maxUIArchiveSize, 48<<20)
++	}
++	if maxUIEntries != 10000 {
++		t.Fatalf("maxUIEntries = %d, want 10000", maxUIEntries)
++	}
++
++	prevHome := C.Path.HomeDir()
++	t.Cleanup(func() { C.SetHomeDir(prevHome) })
++	home := t.TempDir()
++	C.SetHomeDir(home)
++
++	t.Run("accepts valid zip and tar.gz within entry limit", func(t *testing.T) {
++		for _, tc := range []struct {
++			name string
++			data []byte
++		}{
++			{name: "zip", data: buildTestZipArchive(t, 3, []byte("ok-zip"))},
++			{name: "tar.gz", data: buildTestTarGzArchive(t, 3, []byte("ok-tgz"))},
++		} {
++			t.Run(tc.name, func(t *testing.T) {
++				dir := t.TempDir()
++				if err := extract(tc.data, dir); err != nil {
++					t.Fatalf("extract(%s) failed: %v", tc.name, err)
++				}
++				want := "ok-" + tc.name
++				if tc.name == "tar.gz" {
++					want = "ok-tgz"
++				}
++				got, err := os.ReadFile(filepath.Join(dir, "ui", "file-00000.txt"))
++				if err != nil || string(got) != want {
++					t.Fatalf("extracted %s = (%q, %v), want %q", tc.name, got, err, want)
++				}
++			})
++		}
++	})
++
++	t.Run("rejects archive entry overflow for zip and tar.gz", func(t *testing.T) {
++		for _, tc := range []struct {
++			name string
++			data []byte
++		}{
++			{name: "zip", data: buildTestZipArchive(t, maxUIEntries+1, nil)},
++			{name: "tar.gz", data: buildTestTarGzArchive(t, maxUIEntries+1, nil)},
++		} {
++			t.Run(tc.name, func(t *testing.T) {
++				err := extract(tc.data, t.TempDir())
++				if err == nil || !strings.Contains(err.Error(), "more than 10000 entries") {
++					t.Fatalf("extract(%s) err = %v, want entry limit error", tc.name, err)
++				}
++			})
++		}
++	})
++
++	t.Run("preserves existing UI on HTTP error and installs valid tar.gz", func(t *testing.T) {
++		uiDir := filepath.Join(home, "ui")
++		if err := os.MkdirAll(uiDir, 0o755); err != nil {
++			t.Fatal(err)
++		}
++		sentinel := filepath.Join(uiDir, "index.html")
++		if err := os.WriteFile(sentinel, []byte("old-ui"), 0o644); err != nil {
++			t.Fatal(err)
++		}
++
++		validArchive := buildTestTarGzArchive(t, 2, []byte("new-ui"))
++		var step atomic.Int32
++		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++			if step.Add(1) == 1 {
++				w.WriteHeader(http.StatusNotFound)
++				_, _ = w.Write([]byte("<html>404</html>"))
++				return
++			}
++			w.WriteHeader(http.StatusOK)
++			_, _ = w.Write(validArchive)
++		}))
++		t.Cleanup(srv.Close)
++
++		u := NewUiUpdater("ui", srv.URL, "")
++		if err := u.DownloadUI(); err == nil || !strings.Contains(err.Error(), "404 Not Found") {
++			t.Fatalf("expected HTTP 404 error, got %v", err)
++		}
++		kept, err := os.ReadFile(sentinel)
++		if err != nil || string(kept) != "old-ui" {
++			t.Fatalf("existing UI was modified after HTTP error: (%q, %v)", kept, err)
++		}
++
++		if err := u.DownloadUI(); err != nil {
++			t.Fatalf("valid UI download failed: %v", err)
++		}
++		updated, err := os.ReadFile(filepath.Join(uiDir, "file-00000.txt"))
++		if err != nil || string(updated) != "new-ui" {
++			t.Fatalf("updated UI file = (%q, %v), want new-ui", updated, err)
++		}
++		if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
++			t.Fatalf("old UI file still present: %v", err)
++		}
++	})
++}
+diff --git a/component/updater/utils.go b/component/updater/utils.go
+index 58a0a54..8b88fd5 100644
+--- a/component/updater/utils.go
++++ b/component/updater/utils.go
+@@ -2,7 +2,10 @@ package updater
+ 
+ import (
+ 	"context"
++	"errors"
++	"fmt"
+ 	"io"
++	"math"
+ 	"os"
+ 	"time"
+ 
+@@ -13,7 +16,22 @@ import (
+ 
+ const defaultHttpTimeout = time.Second * 90
+ 
+-func downloadForBytes(url string) ([]byte, error) {
++func readAllLimit(r io.Reader, limit int64) ([]byte, error) {
++	if limit > 0 && limit < math.MaxInt64 {
++		// Read one extra byte to reject oversized bodies without silent truncation.
++		buf, err := io.ReadAll(io.LimitReader(r, limit+1))
++		if err != nil {
++			return nil, err
++		}
++		if int64(len(buf)) > limit {
++			return nil, fmt.Errorf("response exceeds size limit of %d bytes", limit)
++		}
++		return buf, nil
++	}
++	return io.ReadAll(r)
++}
++
++func downloadForBytes(url string, limit int64) ([]byte, error) {
+ 	ctx, cancel := context.WithTimeout(context.Background(), defaultHttpTimeout)
+ 	defer cancel()
+ 	resp, err := mihomoHttp.HttpRequest(ctx, url, http.MethodGet, nil, nil)
+@@ -22,7 +40,14 @@ func downloadForBytes(url string) ([]byte, error) {
+ 	}
+ 	defer resp.Body.Close()
+ 
+-	return io.ReadAll(resp.Body)
++	if resp.StatusCode < 200 || resp.StatusCode > 299 {
++		return nil, errors.New(resp.Status)
++	}
++	if limit > 0 && resp.ContentLength > limit {
++		return nil, fmt.Errorf("response exceeds size limit of %d bytes", limit)
++	}
++
++	return readAllLimit(resp.Body, limit)
+ }
+ 
+ func saveFile(bytes []byte, path string) error {

@@ -1,0 +1,120 @@
+Add the Edge 157 ClientHello profile
+
+This patch targets MetaCubeX/utls v1.9.0-alpha.1 in this series.
+
+Set HelloEdge_Auto to HelloEdge_157. Build it from the Chrome 155 spec and
+remove trust_anchors. Keep the Chrome-based signature list, GREASE, hybrid
+key share, ALPS, and extension permutation.
+
+Checked locally against live ClientHello captures from Microsoft Edge
+157.0.4341.60 on Windows. The capture had 18 extensions and offered
+ML-DSA and GREASE in signature_algorithms, X25519MLKEM768 as a key share,
+and ALPS (0x44cd).
+
+Implementation and capture reference
+- Medium1992/utls f03e50a and the Edge 157.0.4341.60 capture documented by
+  mihomo-proxy-ros.
+  https://github.com/Medium1992/utls/commit/f03e50a184276d232bee8fd8e21e920dbf739c60
+  https://github.com/Medium1992/mihomo-proxy-ros/blob/main/core_patches/utls/apply.sh
+
+diff --git a/u_browser_profiles_test.go b/u_browser_profiles_test.go
+index 7924b86..5461344 100644
+--- a/u_browser_profiles_test.go
++++ b/u_browser_profiles_test.go
+@@ -275,3 +275,56 @@ func TestShuffleChromeTLSExtensions(t *testing.T) {
+ 		t.Fatalf("fallback moved slot 7: %T", fallback[7])
+ 	}
+ }
++
++func TestEdge157Profile(t *testing.T) {
++	if HelloEdge_Auto != HelloEdge_157 {
++		t.Fatalf("HelloEdge_Auto = %s, want %s", HelloEdge_Auto.Str(), HelloEdge_157.Str())
++	}
++
++	edgeSpec, err := UTLSIdToSpec(HelloEdge_157)
++	if err != nil {
++		t.Fatal(err)
++	}
++	chromeSpec, err := UTLSIdToSpec(HelloChrome_155)
++	if err != nil {
++		t.Fatal(err)
++	}
++	assertSpecMatchesExcept(t, edgeSpec, chromeSpec, reflect.TypeOf((*TrustAnchorsExtension)(nil)))
++
++	uconn := buildTestClientHello(t, HelloEdge_157)
++	var hasHybrid, hasTLS13, hasOldTLS bool
++	var sigAlgs *SignatureAlgorithmsExtension
++	for _, ext := range uconn.Extensions {
++		switch e := ext.(type) {
++		case *TrustAnchorsExtension:
++			t.Fatal("Edge 157 must not include TrustAnchorsExtension")
++		case *SupportedCurvesExtension:
++			for _, curve := range e.Curves {
++				if curve == X25519MLKEM768 {
++					hasHybrid = true
++				}
++			}
++		case *SupportedVersionsExtension:
++			for _, v := range e.Versions {
++				if v == VersionTLS13 {
++					hasTLS13 = true
++				}
++				if v == VersionTLS10 || v == VersionTLS11 {
++					hasOldTLS = true
++				}
++			}
++		case *SignatureAlgorithmsExtension:
++			sigAlgs = e
++		}
++	}
++	if !hasHybrid {
++		t.Fatal("Edge 157 missing X25519MLKEM768")
++	}
++	if !hasTLS13 || hasOldTLS {
++		t.Fatalf("unexpected Edge 157 TLS versions (tls13=%v, old=%v)", hasTLS13, hasOldTLS)
++	}
++	if sigAlgs == nil || !isGREASEUint16(uint16(sigAlgs.SupportedSignatureAlgorithms[0])) {
++		t.Fatal("Edge 157 missing per-connection GREASE in SignatureAlgorithmsExtension")
++	}
++	assertSigAlgGREASEReplaced(t, HelloEdge_157)
++}
+diff --git a/u_common.go b/u_common.go
+index efaeb1e..c6069d7 100644
+--- a/u_common.go
++++ b/u_common.go
+@@ -662,9 +662,10 @@ var (
+ 
+ 	HelloAndroid_11_OkHttp = ClientHelloID{helloAndroid, "11", nil, nil}
+ 
+-	HelloEdge_Auto = HelloEdge_85 // HelloEdge_106 seems to be incompatible with this library
++	HelloEdge_Auto = HelloEdge_157
+ 	HelloEdge_85   = ClientHelloID{helloEdge, "85", nil, nil}
+ 	HelloEdge_106  = ClientHelloID{helloEdge, "106", nil, nil}
++	HelloEdge_157  = ClientHelloID{helloEdge, "157", nil, nil}
+ 
+ 	HelloSafari_Auto = HelloSafari_26_3
+ 	HelloSafari_16_0 = ClientHelloID{helloSafari, "16.0", nil, nil}
+diff --git a/u_parrots.go b/u_parrots.go
+index 30ac556..4eaccd3 100644
+--- a/u_parrots.go
++++ b/u_parrots.go
+@@ -963,6 +963,19 @@ func utlsIdToSpec(id ClientHelloID) (ClientHelloSpec, error) {
+ 				&UtlsGREASEExtension{},
+ 			}),
+ 		}, nil
++	case HelloEdge_157:
++		spec, err := utlsIdToSpec(HelloChrome_155)
++		if err != nil {
++			return spec, err
++		}
++		extensions := make([]TLSExtension, 0, len(spec.Extensions))
++		for _, extension := range spec.Extensions {
++			if _, ok := extension.(*TrustAnchorsExtension); !ok {
++				extensions = append(extensions, extension)
++			}
++		}
++		spec.Extensions = extensions
++		return spec, nil
+ 	case HelloChrome_155, HelloChrome_156, HelloChrome_157, HelloChrome_158:
+ 		return ClientHelloSpec{
+ 			CipherSuites: []uint16{

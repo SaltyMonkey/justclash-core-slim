@@ -1,27 +1,35 @@
-Add the least-connections load-balance strategy.
+Add least-connections and time-rotation strategies to load-balance groups
+
+Least-connections counts pending and open TCP connections and UDP sessions
+relative to each member's share. It reserves the member during selection and
+releases it on dial failure or close. Repeated members carry proportionate
+shares, and ties rotate.
+
+Time-rotation uses one healthy member for new connections during a fixed
+10-minute window. After expiry, or when that member becomes unavailable,
+the next connection advances to the next healthy member in group order.
+
+Selection state belongs to each group. The shared dial path commits selection
+and manages the optional release callback. Unwrap previews the new strategies.
+Both skip unhealthy members and reject hash-key.
+
+Least-connections source:
 Based on upstream PR: https://github.com/MetaCubeX/mihomo/pull/3328
 Source commit: 878bf4bf900f6eab0dd1d51b0f67dc7cc3e20607
 
-Reserve a member when a TCP/UDP dial starts and release it on dial failure or
-connection close. Repeated members carry proportionate shares; dead members
-are skipped, ties rotate and Unwrap reports without reserving. Reject hash-key
-for this strategy. Existing strategies keep their original selection behavior.
-
-Keep each group's least-connections state in its strategy closure. All strategies
-use the same (proxy, optional release) result; selection touch and connection
-acquisition are separate flags. Strategies without connection accounting return
-nil release, so their connections need no additional close wrapper.
-
-Retain the upstream selection algorithm and cover weighted selection, TCP/UDP
-lifetime, dial failures, duplicate close, pending dials, concurrent reservation
-and release, member replacement, per-group isolation, Unwrap and legacy strategy
-contracts. Enable explicitly with strategy: least-connections; it counts
-connections and does not measure throughput/latency or pin sessions.
-
 diff --git a/adapter/outboundgroup/loadbalance.go b/adapter/outboundgroup/loadbalance.go
+index e643904..f099c54 100644
 --- a/adapter/outboundgroup/loadbalance.go
 +++ b/adapter/outboundgroup/loadbalance.go
-@@ -32,7 +32,10 @@
+@@ -16,6 +16,7 @@ import (
+ 	C "github.com/metacubex/mihomo/constant"
+ 	P "github.com/metacubex/mihomo/constant/provider"
+ 
++	"golang.org/x/exp/slices"
+ 	"golang.org/x/net/publicsuffix"
+ )
+ 
+@@ -32,7 +33,10 @@ type LoadBalance struct {
  	expectedStatus string
  }
  
@@ -33,7 +41,7 @@ diff --git a/adapter/outboundgroup/loadbalance.go b/adapter/outboundgroup/loadba
  
  var errStrategy = errors.New("unsupported strategy")
  var errHashKey = errors.New("unsupported hash-key")
-@@ -118,14 +121,23 @@
+@@ -118,14 +122,23 @@ func jumpHash(key uint64, buckets int32) int32 {
  	return int32(b)
  }
  
@@ -58,7 +66,7 @@ diff --git a/adapter/outboundgroup/loadbalance.go b/adapter/outboundgroup/loadba
  		lb.onDialFailed(proxy.Type(), err, lb.healthCheck)
  	}
  
-@@ -139,6 +151,10 @@
+@@ -139,6 +152,10 @@ func (lb *LoadBalance) DialContext(ctx context.Context, metadata *C.Metadata) (c
  		})
  	}
  
@@ -69,7 +77,7 @@ diff --git a/adapter/outboundgroup/loadbalance.go b/adapter/outboundgroup/loadba
  	return
  }
  
-@@ -150,8 +166,18 @@
+@@ -150,8 +167,18 @@ func (lb *LoadBalance) ListenPacketContext(ctx context.Context, metadata *C.Meta
  		}
  	}()
  
@@ -90,7 +98,7 @@ diff --git a/adapter/outboundgroup/loadbalance.go b/adapter/outboundgroup/loadba
  }
  
  // SupportUDP implements C.ProxyAdapter
-@@ -167,7 +193,7 @@
+@@ -167,7 +194,7 @@ func (lb *LoadBalance) IsL3Protocol(metadata *C.Metadata) bool {
  func strategyRoundRobin(url string) strategyFn {
  	idx := 0
  	idxMutex := sync.Mutex{}
@@ -99,19 +107,47 @@ diff --git a/adapter/outboundgroup/loadbalance.go b/adapter/outboundgroup/loadba
  		idxMutex.Lock()
  		defer idxMutex.Unlock()
  
-@@ -185,35 +211,35 @@
+@@ -185,35 +212,66 @@ func strategyRoundRobin(url string) strategyFn {
  			proxy := proxies[id]
  			if proxy.AliveForTestUrl(url) {
  				i++
 -				return proxy
--			}
--		}
--
--		return proxies[0]
 +				return proxy, nil
-+			}
+ 			}
+ 		}
+ 
+-		return proxies[0]
++		return proxies[0], nil
++	}
++}
++
++func strategyTimeRotation(url string, now func() time.Time) strategyFn {
++	const ttl = 10 * time.Minute
++	var mu sync.Mutex
++	var current C.Proxy
++	var rotateAt time.Time
++
++	return func(proxies []C.Proxy, _ *C.Metadata, _ bool, acquire bool) (C.Proxy, func()) {
++		mu.Lock()
++		defer mu.Unlock()
++
++		t := now()
++		index := slices.Index(proxies, current)
++		if index >= 0 && t.Before(rotateAt) && current.AliveForTestUrl(url) {
++			return current, nil
 +		}
 +
++		for offset := 1; offset <= len(proxies); offset++ {
++			proxy := proxies[(index+offset)%len(proxies)]
++			// Try another healthy member before returning to the current one.
++			if proxy == current && offset < len(proxies) || !proxy.AliveForTestUrl(url) {
++				continue
++			}
++			if acquire {
++				current, rotateAt = proxy, t.Add(ttl)
++			}
++			return proxy, nil
++		}
 +		return proxies[0], nil
  	}
  }
@@ -135,19 +171,16 @@ diff --git a/adapter/outboundgroup/loadbalance.go b/adapter/outboundgroup/loadba
  		for _, proxy := range proxies {
  			if proxy.AliveForTestUrl(url) {
 -				return proxy
--			}
--		}
--
--		return proxies[0]
 +				return proxy, nil
-+			}
-+		}
-+
+ 			}
+ 		}
+ 
+-		return proxies[0]
 +		return proxies[0], nil
  	}
  }
  
-@@ -223,7 +249,7 @@
+@@ -223,7 +281,7 @@ func strategyStickySessions(url string, keyOf keyFn) strategyFn {
  	lruCache := lru.New[uint64, int](
  		lru.WithAge[uint64, int](int64(ttl.Seconds())),
  		lru.WithSize[uint64, int](1000))
@@ -156,7 +189,7 @@ diff --git a/adapter/outboundgroup/loadbalance.go b/adapter/outboundgroup/loadba
  		key := utils.MapHash(keyOf(metadata))
  		length := len(proxies)
  		idx, has := lruCache.Get(key)
-@@ -239,21 +265,102 @@
+@@ -239,21 +297,102 @@ func strategyStickySessions(url string, keyOf keyFn) strategyFn {
  					lruCache.Set(key, nowIdx)
  				}
  
@@ -262,7 +295,7 @@ diff --git a/adapter/outboundgroup/loadbalance.go b/adapter/outboundgroup/loadba
  }
  
  // MarshalJSON implements C.ProxyAdapter
-@@ -303,6 +410,12 @@
+@@ -303,6 +442,17 @@ func NewLoadBalance(option GroupCommonOption, loadBalanceOption LoadBalanceOptio
  		strategyFn = strategyRoundRobin(option.URL)
  	case "sticky-sessions":
  		strategyFn = strategyStickySessions(option.URL, withKey(getKeyWithSrcAndDst))
@@ -272,144 +305,17 @@ diff --git a/adapter/outboundgroup/loadbalance.go b/adapter/outboundgroup/loadba
 +			return nil, fmt.Errorf("%w: least-connections does not hash", errHashKey)
 +		}
 +		strategyFn = strategyLeastConnections(option.URL)
++	case "time-rotation":
++		if loadBalanceOption.HashKey != "" {
++			return nil, fmt.Errorf("%w: time-rotation does not hash", errHashKey)
++		}
++		strategyFn = strategyTimeRotation(option.URL, time.Now)
  	default:
  		return nil, fmt.Errorf("%w: %s", errStrategy, loadBalanceOption.Strategy)
  	}
-diff --git a/adapter/outboundgroup/loadbalance_test.go b/adapter/outboundgroup/loadbalance_test.go
---- a/adapter/outboundgroup/loadbalance_test.go
-+++ b/adapter/outboundgroup/loadbalance_test.go
-@@ -50,7 +50,7 @@
- 	proxies := balancedProxies(8)
- 	hosts := []string{"a.example.com", "b.example.org", "c.example.net", "d.example.io"}
- 
--	byUser := strategyConsistentHashing(testUrl, getKeyWithInUser(getKey))
-+	byUser := selectForTest(t, strategyConsistentHashing(testUrl, getKeyWithInUser(getKey)))
- 	pinned := indexOf(t, proxies, byUser(proxies, request("job-1", hosts[0]), false))
- 	for _, host := range hosts {
- 		selected := byUser(proxies, request("job-1", host), false)
-@@ -87,13 +87,13 @@
- // address cannot separate its own concurrent jobs without a supplied identity.
- func TestLoadBalanceHashKeyInUserSeparatesJobsSharingASourceAddress(t *testing.T) {
- 	proxies := balancedProxies(8)
--	strategy := strategyStickySessions(testUrl, getKeyWithInUser(getKeyWithSrcAndDst))
-+	strategy := selectForTest(t, strategyStickySessions(testUrl, getKeyWithInUser(getKeyWithSrcAndDst)))
- 
- 	first := indexOf(t, proxies, strategy(proxies, request("job-1", "a.example.com"), false))
- 	require.Equal(t, first,
- 		indexOf(t, proxies, strategy(proxies, request("job-1", "b.example.org"), false)))
- 
--	shared := strategyStickySessions(testUrl, getKeyWithSrcAndDst)
-+	shared := selectForTest(t, strategyStickySessions(testUrl, getKeyWithSrcAndDst))
- 	require.Equal(t,
- 		indexOf(t, proxies, shared(proxies, request("job-1", "a.example.com"), false)),
- 		indexOf(t, proxies, shared(proxies, request("job-2", "a.example.com"), false)),
-@@ -141,3 +141,104 @@
- 		LoadBalanceOption{Strategy: "consistent-hashing", HashKey: "nonsense"}, nil, nil)
- 	require.ErrorIs(t, err, errHashKey)
- }
-+
-+// Adapt selection-only assertions while checking the common release contract.
-+func selectForTest(t *testing.T, strategy strategyFn) func([]C.Proxy, *C.Metadata, bool) C.Proxy {
-+	t.Helper()
-+	return func(proxies []C.Proxy, metadata *C.Metadata, touch bool) C.Proxy {
-+		proxy, release := strategy(proxies, metadata, touch, false)
-+		require.Nil(t, release)
-+		return proxy
-+	}
-+}
-+
-+// deadProxy fails its health check, so every strategy must skip it.
-+type deadProxy struct{ C.Proxy }
-+
-+func (deadProxy) AliveForTestUrl(string) bool { return false }
-+
-+func countPicks(t *testing.T, lc *leastConnections, proxies []C.Proxy, n int) ([]int, []func()) {
-+	t.Helper()
-+	counts := make([]int, len(proxies))
-+	releases := make([]func(), 0, n)
-+	for i := 0; i < n; i++ {
-+		proxy, release := lc.pick(proxies, testUrl, true)
-+		counts[indexOf(t, proxies, proxy)]++
-+		releases = append(releases, release)
-+	}
-+	return counts, releases
-+}
-+
-+// Connections of one destination must spread: this is the case the hashing
-+// strategies cannot serve and the reason the strategy exists.
-+func TestLoadBalanceLeastConnectionsSpreadsOpenConnections(t *testing.T) {
-+	proxies := balancedProxies(3)
-+	counts, _ := countPicks(t, newLeastConnections(), proxies, 9)
-+	require.Equal(t, []int{3, 3, 3}, counts)
-+}
-+
-+func TestLoadBalanceLeastConnectionsReusesAReleasedMember(t *testing.T) {
-+	proxies := balancedProxies(3)
-+	lc := newLeastConnections()
-+	first, release := lc.pick(proxies, testUrl, true)
-+	_, _ = countPicks(t, lc, proxies, 2) // one connection on every member
-+
-+	release()
-+	release() // a second release must not free a connection that is still open
-+	next, _ := lc.pick(proxies, testUrl, true)
-+	require.Same(t, first, next, "the only member below the others must get the next connection")
-+
-+	_, _ = countPicks(t, lc, proxies, 3) // two on every member again
-+	require.Equal(t, map[C.Proxy]int{proxies[0]: 2, proxies[1]: 2, proxies[2]: 2}, lc.active)
-+}
-+
-+// A member listed twice holds two shares, the same weighting round-robin
-+// already gives a repeated name.
-+func TestLoadBalanceLeastConnectionsWeighsARepeatedMember(t *testing.T) {
-+	members := balancedProxies(2)
-+	fast, slow := members[0], members[1]
-+	proxies := []C.Proxy{fast, fast, slow}
-+	lc := newLeastConnections()
-+	got := map[C.Proxy]int{}
-+	for i := 0; i < 6; i++ {
-+		proxy, _ := lc.pick(proxies, testUrl, true)
-+		got[proxy]++
-+	}
-+	require.Equal(t, 4, got[fast])
-+	require.Equal(t, 2, got[slow])
-+}
-+
-+func TestLoadBalanceLeastConnectionsSkipsADeadMember(t *testing.T) {
-+	alive := balancedProxies(2)
-+	dead := deadProxy{balancedProxies(1)[0]}
-+	proxies := []C.Proxy{dead, alive[0], alive[1]}
-+	counts, _ := countPicks(t, newLeastConnections(), proxies, 4)
-+	require.Equal(t, []int{0, 2, 2}, counts)
-+
-+	// With nobody alive the group still answers, like every other strategy.
-+	allDead := []C.Proxy{deadProxy{alive[0]}, deadProxy{alive[1]}}
-+	proxy, _ := newLeastConnections().pick(allDead, testUrl, true)
-+	require.Equal(t, allDead[0], proxy)
-+}
-+
-+// Unwrap reports a member without opening anything, so it must not count.
-+func TestLoadBalanceLeastConnectionsReportingDoesNotCount(t *testing.T) {
-+	proxies := balancedProxies(2)
-+	lc := newLeastConnections()
-+	for i := 0; i < 5; i++ {
-+		_, release := lc.pick(proxies, testUrl, false)
-+		require.Nil(t, release)
-+	}
-+	require.Empty(t, lc.active)
-+}
-+
-+func TestLoadBalanceLeastConnectionsRejectsAHashKey(t *testing.T) {
-+	_, err := NewLoadBalance(GroupCommonOption{Name: "lb"},
-+		LoadBalanceOption{Strategy: "least-connections", HashKey: "in-user"}, nil, nil)
-+	require.ErrorIs(t, err, errHashKey)
-+
-+	lb, err := NewLoadBalance(GroupCommonOption{Name: "lb"},
-+		LoadBalanceOption{Strategy: "least-connections"}, nil, nil)
-+	require.NoError(t, err)
-+	require.NotNil(t, lb.strategyFn)
-+}
 diff --git a/adapter/outboundgroup/loadbalance_lifecycle_test.go b/adapter/outboundgroup/loadbalance_lifecycle_test.go
 new file mode 100644
+index 0000000..b2624cc
 --- /dev/null
 +++ b/adapter/outboundgroup/loadbalance_lifecycle_test.go
 @@ -0,0 +1,304 @@
@@ -716,4 +622,261 @@ new file mode 100644
 +	require.Equal(t, map[C.Proxy]int{replacement: 1}, lc.active)
 +	releaseNew()
 +	require.Empty(t, lc.active)
++}
+diff --git a/adapter/outboundgroup/loadbalance_rotation_test.go b/adapter/outboundgroup/loadbalance_rotation_test.go
+new file mode 100644
+index 0000000..9f12ea3
+--- /dev/null
++++ b/adapter/outboundgroup/loadbalance_rotation_test.go
+@@ -0,0 +1,117 @@
++package outboundgroup
++
++import (
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++
++	C "github.com/metacubex/mihomo/constant"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++type rotationTestProxy struct {
++	leastTestProxy
++	alive bool
++}
++
++func (p *rotationTestProxy) AliveForTestUrl(string) bool { return p.alive }
++
++func TestLoadBalanceTimeRotationWindow(t *testing.T) {
++	now := time.Unix(0, 0)
++	interval := 10 * time.Minute
++	a := &leastTestProxy{name: "a"}
++	b := &leastTestProxy{name: "b"}
++	c := &leastTestProxy{name: "c"}
++	provider := &leastTestProvider{proxies: []C.Proxy{a, a, b, c}}
++	group, err := NewLoadBalance(GroupCommonOption{Name: "rotation-test", Interval: 60},
++		LoadBalanceOption{Strategy: "time-rotation"}, a, []P.ProxyProvider{provider})
++	require.NoError(t, err)
++	group.strategyFn = strategyTimeRotation("", func() time.Time { return now })
++
++	open := func(network, name string) leastTestConnection {
++		t.Helper()
++		conn, err := leastTestDial(group, network)
++		require.NoError(t, err)
++		t.Cleanup(func() { _ = conn.Close() })
++		require.Equal(t, C.Chain{name, "rotation-test"}, conn.Chains())
++		return conn
++	}
++
++	require.Same(t, a, group.Unwrap(nil, true))
++	now = now.Add(interval)
++	oldTCP := open("tcp", "a")
++	now = now.Add(interval - time.Nanosecond)
++	oldUDP := open("udp", "a")
++	now = now.Add(time.Nanosecond)
++	require.Same(t, b, group.Unwrap(nil, true))
++
++	now = now.Add(interval)
++	open("udp", "b")
++	open("tcp", "b")
++	require.Equal(t, C.Chain{"a", "rotation-test"}, oldTCP.Chains())
++	require.Equal(t, C.Chain{"a", "rotation-test"}, oldUDP.Chains())
++
++	now = now.Add(4 * interval)
++	open("tcp", "c")
++	now = now.Add(interval)
++	open("tcp", "a")
++}
++
++func TestLoadBalanceTimeRotationProviderChanges(t *testing.T) {
++	now := time.Unix(0, 0)
++	choose := strategyTimeRotation("", func() time.Time { return now })
++	a := &rotationTestProxy{alive: true}
++	b := &rotationTestProxy{alive: true}
++	c := &rotationTestProxy{alive: true}
++	check := func(proxies []C.Proxy, want C.Proxy) {
++		t.Helper()
++		got, release := choose(proxies, nil, true, true)
++		require.Same(t, want, got)
++		require.Nil(t, release)
++	}
++
++	check([]C.Proxy{a, b, c}, a)
++	check([]C.Proxy{b, a, c}, a)
++	a.alive = false
++	check([]C.Proxy{b, a, c}, c)
++	check([]C.Proxy{a, b}, b)
++
++	b.alive = false
++	check([]C.Proxy{a, b}, a)
++	b.alive = true
++	check([]C.Proxy{a, b}, b)
++}
++
++func TestLoadBalanceTimeRotationConcurrentBoundary(t *testing.T) {
++	now := time.Unix(0, 0)
++	choose := strategyTimeRotation("", func() time.Time { return now })
++	a := &leastTestProxy{name: "a"}
++	b := &leastTestProxy{name: "b"}
++	c := &leastTestProxy{name: "c"}
++	proxies := []C.Proxy{a, b, c}
++
++	first, _ := choose(proxies, nil, true, true)
++	require.Same(t, a, first)
++	now = now.Add(10 * time.Minute)
++
++	start := make(chan struct{})
++	results := make(chan C.Proxy, 16)
++	for i := 0; i < cap(results); i++ {
++		go func() {
++			<-start
++			got, _ := choose(proxies, nil, true, true)
++			results <- got
++		}()
++	}
++	close(start)
++	for i := 0; i < cap(results); i++ {
++		require.Same(t, b, <-results)
++	}
++}
++
++func TestLoadBalanceTimeRotationRejectsAHashKey(t *testing.T) {
++	_, err := NewLoadBalance(GroupCommonOption{},
++		LoadBalanceOption{Strategy: "time-rotation", HashKey: "in-user"}, nil, nil)
++	require.ErrorIs(t, err, errHashKey)
++}
+diff --git a/adapter/outboundgroup/loadbalance_test.go b/adapter/outboundgroup/loadbalance_test.go
+index 45eb963..35d5cb3 100644
+--- a/adapter/outboundgroup/loadbalance_test.go
++++ b/adapter/outboundgroup/loadbalance_test.go
+@@ -50,7 +50,7 @@ func TestLoadBalanceHashKeyInUserSurvivesADestinationChange(t *testing.T) {
+ 	proxies := balancedProxies(8)
+ 	hosts := []string{"a.example.com", "b.example.org", "c.example.net", "d.example.io"}
+ 
+-	byUser := strategyConsistentHashing(testUrl, getKeyWithInUser(getKey))
++	byUser := selectForTest(t, strategyConsistentHashing(testUrl, getKeyWithInUser(getKey)))
+ 	pinned := indexOf(t, proxies, byUser(proxies, request("job-1", hosts[0]), false))
+ 	for _, host := range hosts {
+ 		selected := byUser(proxies, request("job-1", host), false)
+@@ -87,13 +87,13 @@ func TestLoadBalanceHashKeyInUserKeepsUsersDistinct(t *testing.T) {
+ // address cannot separate its own concurrent jobs without a supplied identity.
+ func TestLoadBalanceHashKeyInUserSeparatesJobsSharingASourceAddress(t *testing.T) {
+ 	proxies := balancedProxies(8)
+-	strategy := strategyStickySessions(testUrl, getKeyWithInUser(getKeyWithSrcAndDst))
++	strategy := selectForTest(t, strategyStickySessions(testUrl, getKeyWithInUser(getKeyWithSrcAndDst)))
+ 
+ 	first := indexOf(t, proxies, strategy(proxies, request("job-1", "a.example.com"), false))
+ 	require.Equal(t, first,
+ 		indexOf(t, proxies, strategy(proxies, request("job-1", "b.example.org"), false)))
+ 
+-	shared := strategyStickySessions(testUrl, getKeyWithSrcAndDst)
++	shared := selectForTest(t, strategyStickySessions(testUrl, getKeyWithSrcAndDst))
+ 	require.Equal(t,
+ 		indexOf(t, proxies, shared(proxies, request("job-1", "a.example.com"), false)),
+ 		indexOf(t, proxies, shared(proxies, request("job-2", "a.example.com"), false)),
+@@ -141,3 +141,104 @@ func TestLoadBalanceHashKeyRejectsUnusableConfigs(t *testing.T) {
+ 		LoadBalanceOption{Strategy: "consistent-hashing", HashKey: "nonsense"}, nil, nil)
+ 	require.ErrorIs(t, err, errHashKey)
+ }
++
++// Adapt selection-only assertions while checking the common release contract.
++func selectForTest(t *testing.T, strategy strategyFn) func([]C.Proxy, *C.Metadata, bool) C.Proxy {
++	t.Helper()
++	return func(proxies []C.Proxy, metadata *C.Metadata, touch bool) C.Proxy {
++		proxy, release := strategy(proxies, metadata, touch, false)
++		require.Nil(t, release)
++		return proxy
++	}
++}
++
++// deadProxy fails its health check, so every strategy must skip it.
++type deadProxy struct{ C.Proxy }
++
++func (deadProxy) AliveForTestUrl(string) bool { return false }
++
++func countPicks(t *testing.T, lc *leastConnections, proxies []C.Proxy, n int) ([]int, []func()) {
++	t.Helper()
++	counts := make([]int, len(proxies))
++	releases := make([]func(), 0, n)
++	for i := 0; i < n; i++ {
++		proxy, release := lc.pick(proxies, testUrl, true)
++		counts[indexOf(t, proxies, proxy)]++
++		releases = append(releases, release)
++	}
++	return counts, releases
++}
++
++// Connections of one destination must spread: this is the case the hashing
++// strategies cannot serve and the reason the strategy exists.
++func TestLoadBalanceLeastConnectionsSpreadsOpenConnections(t *testing.T) {
++	proxies := balancedProxies(3)
++	counts, _ := countPicks(t, newLeastConnections(), proxies, 9)
++	require.Equal(t, []int{3, 3, 3}, counts)
++}
++
++func TestLoadBalanceLeastConnectionsReusesAReleasedMember(t *testing.T) {
++	proxies := balancedProxies(3)
++	lc := newLeastConnections()
++	first, release := lc.pick(proxies, testUrl, true)
++	_, _ = countPicks(t, lc, proxies, 2) // one connection on every member
++
++	release()
++	release() // a second release must not free a connection that is still open
++	next, _ := lc.pick(proxies, testUrl, true)
++	require.Same(t, first, next, "the only member below the others must get the next connection")
++
++	_, _ = countPicks(t, lc, proxies, 3) // two on every member again
++	require.Equal(t, map[C.Proxy]int{proxies[0]: 2, proxies[1]: 2, proxies[2]: 2}, lc.active)
++}
++
++// A member listed twice holds two shares, the same weighting round-robin
++// already gives a repeated name.
++func TestLoadBalanceLeastConnectionsWeighsARepeatedMember(t *testing.T) {
++	members := balancedProxies(2)
++	fast, slow := members[0], members[1]
++	proxies := []C.Proxy{fast, fast, slow}
++	lc := newLeastConnections()
++	got := map[C.Proxy]int{}
++	for i := 0; i < 6; i++ {
++		proxy, _ := lc.pick(proxies, testUrl, true)
++		got[proxy]++
++	}
++	require.Equal(t, 4, got[fast])
++	require.Equal(t, 2, got[slow])
++}
++
++func TestLoadBalanceLeastConnectionsSkipsADeadMember(t *testing.T) {
++	alive := balancedProxies(2)
++	dead := deadProxy{balancedProxies(1)[0]}
++	proxies := []C.Proxy{dead, alive[0], alive[1]}
++	counts, _ := countPicks(t, newLeastConnections(), proxies, 4)
++	require.Equal(t, []int{0, 2, 2}, counts)
++
++	// With nobody alive the group still answers, like every other strategy.
++	allDead := []C.Proxy{deadProxy{alive[0]}, deadProxy{alive[1]}}
++	proxy, _ := newLeastConnections().pick(allDead, testUrl, true)
++	require.Equal(t, allDead[0], proxy)
++}
++
++// Unwrap reports a member without opening anything, so it must not count.
++func TestLoadBalanceLeastConnectionsReportingDoesNotCount(t *testing.T) {
++	proxies := balancedProxies(2)
++	lc := newLeastConnections()
++	for i := 0; i < 5; i++ {
++		_, release := lc.pick(proxies, testUrl, false)
++		require.Nil(t, release)
++	}
++	require.Empty(t, lc.active)
++}
++
++func TestLoadBalanceLeastConnectionsRejectsAHashKey(t *testing.T) {
++	_, err := NewLoadBalance(GroupCommonOption{Name: "lb"},
++		LoadBalanceOption{Strategy: "least-connections", HashKey: "in-user"}, nil, nil)
++	require.ErrorIs(t, err, errHashKey)
++
++	lb, err := NewLoadBalance(GroupCommonOption{Name: "lb"},
++		LoadBalanceOption{Strategy: "least-connections"}, nil, nil)
++	require.NoError(t, err)
++	require.NotNil(t, lb.strategyFn)
 +}

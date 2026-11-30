@@ -1,0 +1,175 @@
+Shuffle Chrome TLS extensions uniformly using crypto/rand
+
+This patch targets MetaCubeX/utls v1.9.0-alpha.1 in this series.
+
+Apply Fisher-Yates to the movable extensions while preserving the positions
+of GREASE, padding, and pre_shared_key. Draw each index with crypto/rand
+and shuffle the remaining positions with math/rand if that reader fails.
+
+Implementation source
+- Medium1992/utls f03e50a, as used by mihomo-proxy-ros.
+  https://github.com/Medium1992/utls/commit/f03e50a184276d232bee8fd8e21e920dbf739c60
+  https://github.com/Medium1992/mihomo-proxy-ros/blob/main/core_patches/utls/apply.sh
+
+diff --git a/u_browser_profiles_test.go b/u_browser_profiles_test.go
+index 06738ce..7924b86 100644
+--- a/u_browser_profiles_test.go
++++ b/u_browser_profiles_test.go
+@@ -194,3 +194,84 @@ func TestChrome158ProfileAndTrustAnchors(t *testing.T) {
+ 		t.Fatal("expected UnmarshalJSON to reject empty trust anchor ID")
+ 	}
+ }
++
++type failingReader struct{}
++
++func (failingReader) Read([]byte) (int, error) {
++	return 0, io.ErrUnexpectedEOF
++}
++
++func TestShuffleChromeTLSExtensions(t *testing.T) {
++	makeExts := func() []TLSExtension {
++		return []TLSExtension{
++			&UtlsGREASEExtension{},
++			&SNIExtension{},
++			&ALPNExtension{},
++			&StatusRequestExtension{},
++			&SCTExtension{},
++			&UtlsGREASEExtension{},
++			&UtlsPaddingExtension{},
++			&UtlsPreSharedKeyExtension{},
++		}
++	}
++
++	seenFirst := make(map[reflect.Type]bool)
++	for i := 0; i < 256; i++ {
++		out := ShuffleChromeTLSExtensions(makeExts())
++		if _, ok := out[0].(*UtlsGREASEExtension); !ok {
++			t.Fatalf("slot 0 moved: got %T", out[0])
++		}
++		if _, ok := out[5].(*UtlsGREASEExtension); !ok {
++			t.Fatalf("slot 5 moved: got %T", out[5])
++		}
++		if _, ok := out[6].(*UtlsPaddingExtension); !ok {
++			t.Fatalf("slot 6 moved: got %T", out[6])
++		}
++		if _, ok := out[7].(*UtlsPreSharedKeyExtension); !ok {
++			t.Fatalf("slot 7 moved: got %T", out[7])
++		}
++		seenFirst[reflect.TypeOf(out[1])] = true
++	}
++	if len(seenFirst) != 4 {
++		t.Fatalf("expected all 4 movable extension types to visit slot 1, saw %d", len(seenFirst))
++	}
++
++	// Verify per-swap draws differ even when readers share the first 8 bytes.
++	prefix := []byte{1, 2, 3, 4, 5, 6, 7, 8}
++	r1 := bytes.NewReader(append(append([]byte(nil), prefix...), make([]byte, 64)...))
++	r2Tail := make([]byte, 64)
++	for i := range r2Tail {
++		r2Tail[i] = byte(255 - i)
++	}
++	r2 := bytes.NewReader(append(append([]byte(nil), prefix...), r2Tail...))
++	makeWide := func() []TLSExtension {
++		return []TLSExtension{
++			&SNIExtension{}, &ExtendedMasterSecretExtension{}, &RenegotiationInfoExtension{},
++			&SupportedCurvesExtension{}, &SupportedPointsExtension{}, &SessionTicketExtension{},
++			&ALPNExtension{}, &StatusRequestExtension{}, &SignatureAlgorithmsExtension{},
++			&SCTExtension{}, &KeyShareExtension{}, &PSKKeyExchangeModesExtension{},
++			&SupportedVersionsExtension{},
++		}
++	}
++	o1 := shuffleChromeTLSExtensions(makeWide(), r1)
++	o2 := shuffleChromeTLSExtensions(makeWide(), r2)
++	same := true
++	for i := range o1 {
++		if reflect.TypeOf(o1[i]) != reflect.TypeOf(o2[i]) {
++			same = false
++			break
++		}
++	}
++	if same {
++		t.Fatal("expected distinct swap bytes beyond the first 8 bytes to produce distinct orders")
++	}
++
++	// Fallback reader must still keep fixed extensions pinned.
++	fallback := shuffleChromeTLSExtensions(makeExts(), failingReader{})
++	if _, ok := fallback[0].(*UtlsGREASEExtension); !ok {
++		t.Fatalf("fallback moved slot 0: %T", fallback[0])
++	}
++	if _, ok := fallback[7].(*UtlsPreSharedKeyExtension); !ok {
++		t.Fatalf("fallback moved slot 7: %T", fallback[7])
++	}
++}
+diff --git a/u_parrots.go b/u_parrots.go
+index 9daca2a..30ac556 100644
+--- a/u_parrots.go
++++ b/u_parrots.go
+@@ -12,7 +12,6 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"io"
+-	"math"
+ 	"math/big"
+ 	"math/rand"
+ 	"sort"
+@@ -3020,35 +3019,36 @@ func utlsIdToSpec(id ClientHelloID) (ClientHelloSpec, error) {
+ //
+ // This feature was first introduced by Chrome 106.
+ func ShuffleChromeTLSExtensions(exts []TLSExtension) []TLSExtension {
+-	// unshufCheck checks if the exts[idx] is a GREASE/padding/pre_shared_key extension,
+-	// and returns true on success. For these extensions are considered positionally invariant.
+-	var skipShuf = func(idx int, exts []TLSExtension) bool {
+-		switch exts[idx].(type) {
++	return shuffleChromeTLSExtensions(exts, crand.Reader)
++}
++
++func shuffleChromeTLSExtensions(exts []TLSExtension, randReader io.Reader) []TLSExtension {
++	// GREASE, padding and pre_shared_key keep their places; the rest are
++	// permuted uniformly among themselves, as BoringSSL does. Skipping swaps
++	// against fixed positions left edge extensions unmoved twice as often.
++	var movable []int
++	for i, ext := range exts {
++		switch ext.(type) {
+ 		case *UtlsGREASEExtension, *UtlsPaddingExtension, PreSharedKeyExtension:
+-			return true
+ 		default:
+-			return false
++			movable = append(movable, i)
+ 		}
+ 	}
++	swap := func(i, j int) {
++		exts[movable[i]], exts[movable[j]] = exts[movable[j]], exts[movable[i]]
++	}
+ 
+-	// Shuffle other extensions
+-	randInt64, err := crand.Int(crand.Reader, big.NewInt(math.MaxInt64))
+-	if err != nil {
+-		// warning: random could be deterministic
+-		rand.Shuffle(len(exts), func(i, j int) {
+-			if skipShuf(i, exts) || skipShuf(j, exts) {
+-				return // do not shuffle some of the extensions
+-			}
+-			exts[i], exts[j] = exts[j], exts[i]
+-		})
+-		fmt.Println("Warning: failed to use a cryptographically secure random number generator. The shuffle can be deterministic.")
+-	} else {
+-		rand.New(rand.NewSource(randInt64.Int64())).Shuffle(len(exts), func(i, j int) {
+-			if skipShuf(i, exts) || skipShuf(j, exts) {
+-				return // do not shuffle some of the extensions
+-			}
+-			exts[i], exts[j] = exts[j], exts[i]
+-		})
++	// Fisher-Yates with every swap index drawn from crypto/rand so the shuffle
++	// is not capped by a single math/rand seed.
++	for i := len(movable) - 1; i > 0; i-- {
++		j, err := crand.Int(randReader, big.NewInt(int64(i+1)))
++		if err != nil {
++			// warning: random could be deterministic
++			rand.Shuffle(i+1, swap)
++			fmt.Println("Warning: failed to use a cryptographically secure random number generator. The shuffle can be deterministic.")
++			break
++		}
++		swap(i, int(j.Int64()))
+ 	}
+ 
+ 	return exts

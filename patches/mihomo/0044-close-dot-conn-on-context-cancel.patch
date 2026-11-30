@@ -1,0 +1,404 @@
+Close DoT connection immediately when context is canceled.
+
+ExchangeContext previously delegated ExchangeWithConn to a goroutine with a
+hardcoded 5s client timeout while selecting on ctx.Done(), leaving TLS
+sockets and goroutines dangling until the 5s timeout expired and occasionally
+returning canceled connections to the reuse pool.
+
+Watch ctx with context.AfterFunc in dnsOverTLS.exchangeConn to close the
+active connection immediately upon cancellation, avoid pooling canceled
+connections, and skip non-cancelable allocations when ctx.Done() is nil.
+
+diff --git a/dns/dot.go b/dns/dot.go
+index 78baef1..9eb7325 100644
+--- a/dns/dot.go
++++ b/dns/dot.go
+@@ -26,6 +26,7 @@ type dnsOverTLS struct {
+ 	skipCertVerify bool
+ 	nameCertVerify string
+ 	disableReuse   bool
++	openConn       func(context.Context) (net.Conn, error)
+ 
+ 	access      sync.Mutex
+ 	connections deque.Deque[net.Conn] // LIFO
+@@ -76,18 +77,8 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
+ 				isOldConn = false
+ 			}
+ 
+-			dClient := &D.Client{
+-				UDPSize: 4096,
+-				Timeout: 5 * time.Second,
+-			}
+-			dConn := &D.Conn{
+-				Conn:    conn,
+-				UDPSize: dClient.UDPSize,
+-			}
+-
+-			msg, _, err = dClient.ExchangeWithConn(m, dConn)
++			msg, err = t.exchangeConn(ctx, conn, m)
+ 			if err != nil {
+-				_ = conn.Close()
+ 				conn = nil
+ 				if isOldConn { // retry
+ 					continue
+@@ -118,7 +109,50 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
+ 	}
+ }
+ 
++func (t *dnsOverTLS) exchangeConn(ctx context.Context, conn net.Conn, m *D.Msg) (*D.Msg, error) {
++	if err := ctx.Err(); err != nil {
++		_ = conn.Close()
++		return nil, err
++	}
++
++	var stop func() bool
++	if ctx.Done() != nil {
++		stop = context.AfterFunc(ctx, func() {
++			_ = conn.Close()
++		})
++	}
++	dClient := &D.Client{
++		UDPSize: 4096,
++		Timeout: 5 * time.Second,
++	}
++	dConn := &D.Conn{
++		Conn:    conn,
++		UDPSize: dClient.UDPSize,
++	}
++
++	msg, _, err := dClient.ExchangeWithConn(m, dConn)
++	stopped := true
++	if stop != nil {
++		stopped = stop()
++	}
++	if err != nil {
++		_ = conn.Close()
++		return nil, err
++	}
++	if !stopped || ctx.Err() != nil {
++		_ = conn.Close()
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++		return nil, net.ErrClosed
++	}
++	return msg, nil
++}
++
+ func (t *dnsOverTLS) dialContext(ctx context.Context) (net.Conn, error) {
++	if t.openConn != nil {
++		return t.openConn(ctx)
++	}
+ 	conn, err := t.dialer.DialContext(ctx, "tcp", net.JoinHostPort(t.host, t.port))
+ 	if err != nil {
+ 		return nil, err
+diff --git a/dns/dot_test.go b/dns/dot_test.go
+new file mode 100644
+index 0000000..7229ba5
+--- /dev/null
++++ b/dns/dot_test.go
+@@ -0,0 +1,304 @@
++package dns
++
++import (
++	"context"
++	"encoding/binary"
++	"errors"
++	"io"
++	"net"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	D "github.com/miekg/dns"
++)
++
++type trackedPipeConn struct {
++	net.Conn
++	closeOnce sync.Once
++	closed    chan struct{}
++	closeCnt  atomic.Int32
++}
++
++func newTrackedDoTPipePair() (*trackedPipeConn, net.Conn) {
++	client, server := net.Pipe()
++	return &trackedPipeConn{
++		Conn:   client,
++		closed: make(chan struct{}),
++	}, server
++}
++
++func (c *trackedPipeConn) Close() error {
++	var err error
++	c.closeOnce.Do(func() {
++		c.closeCnt.Add(1)
++		close(c.closed)
++		err = c.Conn.Close()
++	})
++	return err
++}
++
++func readDoTFrame(conn net.Conn) (*D.Msg, error) {
++	var hdr [2]byte
++	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
++		return nil, err
++	}
++	payload := make([]byte, binary.BigEndian.Uint16(hdr[:]))
++	if _, err := io.ReadFull(conn, payload); err != nil {
++		return nil, err
++	}
++	req := new(D.Msg)
++	if err := req.Unpack(payload); err != nil {
++		return nil, err
++	}
++	return req, nil
++}
++
++func writeDoTReply(conn net.Conn, req *D.Msg, ip string) error {
++	resp := new(D.Msg)
++	resp.SetReply(req)
++	resp.Answer = append(resp.Answer, &D.A{
++		Hdr: D.RR_Header{Name: req.Question[0].Name, Rrtype: D.TypeA, Class: D.ClassINET, Ttl: 60},
++		A:   net.ParseIP(ip).To4(),
++	})
++	raw, err := resp.Pack()
++	if err != nil {
++		return err
++	}
++	frame := make([]byte, 2+len(raw))
++	binary.BigEndian.PutUint16(frame[:2], uint16(len(raw)))
++	copy(frame[2:], raw)
++	_, err = conn.Write(frame)
++	return err
++}
++
++func makeDoTQuery(name string, id uint16) *D.Msg {
++	m := new(D.Msg)
++	m.SetQuestion(D.Fqdn(name), D.TypeA)
++	m.Id = id
++	return m
++}
++
++func TestDoTExchangeContextClosesConnOnCancel(t *testing.T) {
++	clientConn, serverConn := newTrackedDoTPipePair()
++	defer serverConn.Close()
++
++	enteredRead := make(chan struct{})
++	serverErr := make(chan error, 1)
++	go func() {
++		req, err := readDoTFrame(serverConn)
++		if err != nil {
++			serverErr <- err
++			return
++		}
++		_ = req
++		close(enteredRead)
++		// Stall until client closes the socket; do not answer.
++		var buf [1]byte
++		_, err = serverConn.Read(buf[:])
++		serverErr <- err
++	}()
++
++	dot := &dnsOverTLS{
++		host: "127.0.0.1",
++		port: "853",
++		openConn: func(context.Context) (net.Conn, error) {
++			return clientConn, nil
++		},
++	}
++	dot.connections.SetBaseCap(maxOldDotConns)
++
++	ctx, cancel := context.WithCancel(context.Background())
++	errCh := make(chan error, 1)
++	go func() {
++		_, err := dot.ExchangeContext(ctx, makeDoTQuery("stalled.example", 1))
++		errCh <- err
++	}()
++
++	<-enteredRead
++	cancel()
++
++	if err := <-errCh; !errors.Is(err, context.Canceled) {
++		t.Fatalf("ExchangeContext err = %v, want context.Canceled", err)
++	}
++	select {
++	case <-clientConn.closed:
++	case <-time.After(500 * time.Millisecond):
++		t.Fatal("DoT connection stayed open after ctx cancel instead of closing immediately")
++	}
++	select {
++	case <-serverErr:
++	case <-time.After(500 * time.Millisecond):
++		t.Fatal("server read did not wake up after DoT cancel")
++	}
++
++	dot.access.Lock()
++	pooled := dot.connections.Len()
++	dot.access.Unlock()
++	if pooled != 0 {
++		t.Fatalf("pooled connections = %d, want 0", pooled)
++	}
++}
++
++func TestDoTExchangeContextDoesNotPoolSlowReplyAfterCancel(t *testing.T) {
++	clientConn, serverConn := newTrackedDoTPipePair()
++	defer serverConn.Close()
++
++	go func() {
++		req, err := readDoTFrame(serverConn)
++		if err != nil {
++			return
++		}
++		// Simulate slow reply after ctx already canceled.
++		time.Sleep(40 * time.Millisecond)
++		_ = writeDoTReply(serverConn, req, "1.1.1.1")
++	}()
++
++	dot := &dnsOverTLS{
++		host: "127.0.0.1",
++		port: "853",
++		openConn: func(context.Context) (net.Conn, error) {
++			return clientConn, nil
++		},
++	}
++	dot.connections.SetBaseCap(maxOldDotConns)
++
++	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
++	defer cancel()
++
++	_, err := dot.ExchangeContext(ctx, makeDoTQuery("slow.example", 2))
++	if !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatalf("ExchangeContext err = %v, want context.DeadlineExceeded", err)
++	}
++	select {
++	case <-clientConn.closed:
++	case <-time.After(500 * time.Millisecond):
++		t.Fatal("slow DoT conn was not closed after ctx deadline")
++	}
++
++	// Give background goroutine a moment to settle and verify it did not push into pool.
++	time.Sleep(60 * time.Millisecond)
++	dot.access.Lock()
++	pooled := dot.connections.Len()
++	dot.access.Unlock()
++	if pooled != 0 {
++		t.Fatalf("canceled slow DoT conn leaked into pool: len=%d", pooled)
++	}
++}
++
++func TestDoTExchangeContextPooledCancelSkipsRedial(t *testing.T) {
++	pooledConn, pooledServer := newTrackedDoTPipePair()
++	defer pooledServer.Close()
++
++	entered := make(chan struct{})
++	go func() {
++		if _, err := readDoTFrame(pooledServer); err != nil {
++			return
++		}
++		close(entered)
++		var buf [1]byte
++		_, _ = pooledServer.Read(buf[:])
++	}()
++
++	var dials atomic.Int32
++	dot := &dnsOverTLS{
++		host: "127.0.0.1",
++		port: "853",
++		openConn: func(context.Context) (net.Conn, error) {
++			dials.Add(1)
++			c, s := newTrackedDoTPipePair()
++			go func() {
++				defer s.Close()
++				req, err := readDoTFrame(s)
++				if err == nil {
++					_ = writeDoTReply(s, req, "8.8.8.8")
++				}
++			}()
++			return c, nil
++		},
++	}
++	dot.connections.SetBaseCap(maxOldDotConns)
++	dot.connections.PushBack(pooledConn)
++
++	ctx, cancel := context.WithCancel(context.Background())
++	errCh := make(chan error, 1)
++	go func() {
++		_, err := dot.ExchangeContext(ctx, makeDoTQuery("pooled-cancel.example", 3))
++		errCh <- err
++	}()
++
++	<-entered
++	cancel()
++	if err := <-errCh; !errors.Is(err, context.Canceled) {
++		t.Fatalf("pooled ExchangeContext err = %v, want context.Canceled", err)
++	}
++	select {
++	case <-pooledConn.closed:
++	case <-time.After(500 * time.Millisecond):
++		t.Fatal("pooled DoT conn was not closed on cancel")
++	}
++	time.Sleep(30 * time.Millisecond)
++	if got := dials.Load(); got != 0 {
++		t.Fatalf("canceled pooled retry dialed %d replacement connections, want 0", got)
++	}
++
++	// Next healthy query recovers via fresh dial.
++	resp, err := dot.ExchangeContext(context.Background(), makeDoTQuery("recover.example", 4))
++	if err != nil || resp == nil || len(resp.Answer) != 1 {
++		t.Fatalf("recovery ExchangeContext = (%v, %v), want 1 answer", resp, err)
++	}
++	dot.Close()
++}
++
++func TestDoTExchangeContextRetriesStalePooledConnWhenActive(t *testing.T) {
++	staleConn, staleServer := newTrackedDoTPipePair()
++	go func() {
++		_, _ = readDoTFrame(staleServer)
++		_ = staleServer.Close()
++	}()
++
++	freshConn, freshServer := newTrackedDoTPipePair()
++	defer freshServer.Close()
++	go func() {
++		for {
++			req, err := readDoTFrame(freshServer)
++			if err != nil {
++				return
++			}
++			_ = writeDoTReply(freshServer, req, "9.9.9.9")
++		}
++	}()
++
++	var dials atomic.Int32
++	dot := &dnsOverTLS{
++		host: "127.0.0.1",
++		port: "853",
++		openConn: func(context.Context) (net.Conn, error) {
++			dials.Add(1)
++			return freshConn, nil
++		},
++	}
++	dot.connections.SetBaseCap(maxOldDotConns)
++	dot.connections.PushBack(staleConn)
++
++	resp, err := dot.ExchangeContext(context.Background(), makeDoTQuery("retry.example", 5))
++	if err != nil || resp == nil || len(resp.Answer) != 1 {
++		t.Fatalf("stale-retry ExchangeContext = (%v, %v), want 1 answer", resp, err)
++	}
++	if dials.Load() != 1 {
++		t.Fatalf("dials = %d, want 1", dials.Load())
++	}
++	select {
++	case <-staleConn.closed:
++	case <-time.After(500 * time.Millisecond):
++		t.Fatal("stale pooled conn was not closed")
++	}
++	dot.access.Lock()
++	pooled := dot.connections.Len()
++	dot.access.Unlock()
++	if pooled != 1 {
++		t.Fatalf("pooled connections after recovery = %d, want 1", pooled)
++	}
++	dot.Close()
++}

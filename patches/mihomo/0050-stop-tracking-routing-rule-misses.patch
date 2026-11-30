@@ -1,0 +1,136 @@
+Stop tracking misses during routing rule evaluation.
+
+RuleWrapper.Match records hits for matching top-level rules. Skipping the
+missCount and missAt updates for unmatched rules removes a time.Now() call
+and atomic writes from each miss. The /rules API reads these counters from
+the wrapper.
+
+diff --git a/rules/wrapper/wrapper.go b/rules/wrapper/wrapper.go
+index f7388d2..f3001b1 100644
+--- a/rules/wrapper/wrapper.go
++++ b/rules/wrapper/wrapper.go
+@@ -61,8 +61,6 @@ func (r *RuleWrapper) Match(metadata *C.Metadata, helper C.RuleMatchHelper) (boo
+ 	ok, adapter := r.Rule.Match(metadata, helper)
+ 	if ok {
+ 		r.Hit()
+-	} else {
+-		r.Miss()
+ 	}
+ 	return ok, adapter
+ }
+diff --git a/rules/wrapper/wrapper_test.go b/rules/wrapper/wrapper_test.go
+new file mode 100644
+index 0000000..1d143e6
+--- /dev/null
++++ b/rules/wrapper/wrapper_test.go
+@@ -0,0 +1,110 @@
++package wrapper
++
++import (
++	"testing"
++	"time"
++
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type stubRule struct {
++	matched bool
++	adapter string
++	calls   int
++}
++
++func (r *stubRule) RuleType() C.RuleType    { return C.Domain }
++func (r *stubRule) Adapter() string         { return r.adapter }
++func (r *stubRule) Payload() string         { return "example.com" }
++func (r *stubRule) ProviderNames() []string { return nil }
++func (r *stubRule) Match(*C.Metadata, C.RuleMatchHelper) (bool, string) {
++	r.calls++
++	if r.matched {
++		return true, r.adapter
++	}
++	return false, ""
++}
++
++type benchMissRule struct{}
++
++func (benchMissRule) RuleType() C.RuleType                                { return C.Domain }
++func (benchMissRule) Adapter() string                                     { return "PROXY" }
++func (benchMissRule) Payload() string                                     { return "example.com" }
++func (benchMissRule) ProviderNames() []string                             { return nil }
++func (benchMissRule) Match(*C.Metadata, C.RuleMatchHelper) (bool, string) { return false, "" }
++
++func TestRuleWrapperHitWithoutMissTracking(t *testing.T) {
++	inner := &stubRule{adapter: "PROXY"}
++	wrapped := NewRuleWrapper(inner)
++
++	metadata := &C.Metadata{Host: "example.org"}
++	helper := C.RuleMatchHelper{}
++
++	ok, adapter := wrapped.Match(metadata, helper)
++	if ok || adapter != "" {
++		t.Fatalf("expected miss, got (%v, %q)", ok, adapter)
++	}
++	if inner.calls != 1 {
++		t.Fatalf("expected 1 inner Match call, got %d", inner.calls)
++	}
++	if wrapped.HitCount() != 0 {
++		t.Fatalf("expected HitCount 0, got %d", wrapped.HitCount())
++	}
++	if wrapped.MissCount() != 0 || !wrapped.MissAt().Equal(time.Unix(0, 0)) {
++		t.Fatalf("expected zero miss stats, got count=%d at=%v", wrapped.MissCount(), wrapped.MissAt())
++	}
++
++	beforeHit := time.Now().Add(-time.Second)
++	inner.matched = true
++	ok, adapter = wrapped.Match(metadata, helper)
++	if !ok || adapter != "PROXY" {
++		t.Fatalf("expected hit PROXY, got (%v, %q)", ok, adapter)
++	}
++	if wrapped.HitCount() != 1 || wrapped.HitAt().Before(beforeHit) {
++		t.Fatalf("expected updated hit stats, got count=%d at=%v", wrapped.HitCount(), wrapped.HitAt())
++	}
++	if wrapped.MissCount() != 0 {
++		t.Fatalf("expected MissCount 0 after hit, got %d", wrapped.MissCount())
++	}
++
++	wrapped.SetDisabled(true)
++	ok, adapter = wrapped.Match(metadata, helper)
++	if ok || adapter != "" {
++		t.Fatalf("expected disabled rule miss, got (%v, %q)", ok, adapter)
++	}
++	if inner.calls != 2 {
++		t.Fatalf("disabled rule should not invoke inner Match, calls=%d", inner.calls)
++	}
++	if wrapped.HitCount() != 1 || wrapped.MissCount() != 0 {
++		t.Fatalf("disabled rule should not alter counters: hit=%d miss=%d", wrapped.HitCount(), wrapped.MissCount())
++	}
++}
++
++func BenchmarkRuleWrapperMiss100(b *testing.B) {
++	rules := make([]C.RuleWrapper, 100)
++	for i := range rules {
++		rules[i] = NewRuleWrapper(benchMissRule{})
++	}
++	metadata := &C.Metadata{Host: "example.org"}
++	helper := C.RuleMatchHelper{}
++
++	b.Run("serial", func(b *testing.B) {
++		b.ReportAllocs()
++		for i := 0; i < b.N; i++ {
++			for _, rule := range rules {
++				rule.Match(metadata, helper)
++			}
++		}
++	})
++
++	b.Run("parallel", func(b *testing.B) {
++		b.ReportAllocs()
++		b.RunParallel(func(pb *testing.PB) {
++			for pb.Next() {
++				for _, rule := range rules {
++					rule.Match(metadata, helper)
++				}
++			}
++		})
++	})
++}

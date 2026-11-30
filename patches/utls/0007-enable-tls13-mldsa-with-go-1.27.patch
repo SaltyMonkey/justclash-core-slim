@@ -1,0 +1,494 @@
+Enable ML-DSA signatures in TLS 1.3 on Go 1.27 and later
+
+This patch targets MetaCubeX/utls v1.9.0-alpha.1 after patches 0001 through 0006.
+
+Use native crypto/mldsa and crypto/x509 support on Go 1.27 and later.
+The compatibility stub reports ML-DSA as unavailable on older Go releases.
+Chrome and Edge keep their advertised ML-DSA schemes on all builds.
+Keep the existing FIPS allowlist.
+
+The Go-version shims and TLS authentication changes are adapted from
+mihomo-proxy-ros and its refraction-networking/uTLS backport.
+https://github.com/Medium1992/mihomo-proxy-ros/blob/main/core_patches/utls/upstream.patch
+
+diff --git a/auth.go b/auth.go
+index f26002e..2936273 100644
+--- a/auth.go
++++ b/auth.go
+@@ -13,6 +13,7 @@ import (
+ 	"crypto/rsa"
+ 	"errors"
+ 	"fmt"
++	"github.com/metacubex/utls/internal/mldsa"
+ 	"golang.org/x/exp/slices"
+ 	"hash"
+ 	"io"
+@@ -42,6 +43,14 @@ func verifyHandshakeSignature(sigType uint8, pubkey crypto.PublicKey, hashFunc c
+ 		if !ed25519.Verify(pubKey, signed, sig) {
+ 			return errors.New("Ed25519 verification failure")
+ 		}
++	case signatureMLDSA:
++		pubKey, ok := pubkey.(*mldsa.PublicKey)
++		if !ok {
++			return fmt.Errorf("expected an ML-DSA public key, got %T", pubkey)
++		}
++		if err := mldsa.Verify(pubKey, signed, sig, nil); err != nil {
++			return fmt.Errorf("ML-DSA verification failure: %w", err)
++		}
+ 	case signaturePKCS1v15:
+ 		pubKey, ok := pubkey.(*rsa.PublicKey)
+ 		if !ok {
+@@ -130,6 +139,8 @@ func typeAndHashFromSignatureScheme(signatureAlgorithm SignatureScheme) (sigType
+ 		sigType = signatureECDSA
+ 	case Ed25519:
+ 		sigType = signatureEd25519
++	case MLDSA44, MLDSA65, MLDSA87:
++		sigType = signatureMLDSA
+ 	default:
+ 		return 0, 0, fmt.Errorf("unsupported signature algorithm: %v", signatureAlgorithm)
+ 	}
+@@ -142,7 +153,7 @@ func typeAndHashFromSignatureScheme(signatureAlgorithm SignatureScheme) (sigType
+ 		hash = crypto.SHA384
+ 	case PKCS1WithSHA512, PSSWithSHA512, ECDSAWithP521AndSHA512:
+ 		hash = crypto.SHA512
+-	case Ed25519:
++	case Ed25519, MLDSA44, MLDSA65, MLDSA87:
+ 		hash = directSigning
+ 	default:
+ 		return 0, 0, fmt.Errorf("unsupported signature algorithm: %v", signatureAlgorithm)
+@@ -165,6 +176,8 @@ func legacyTypeAndHashFromPublicKey(pub crypto.PublicKey) (sigType uint8, hash c
+ 		// full signature, and not even OpenSSL bothers with the
+ 		// complexity, so we can't even test it properly.
+ 		return 0, 0, fmt.Errorf("tls: Ed25519 public keys are not supported before TLS 1.2")
++	case *mldsa.PublicKey:
++		return 0, 0, fmt.Errorf("tls: ML-DSA public keys are not supported before TLS 1.3")
+ 	default:
+ 		return 0, 0, fmt.Errorf("tls: unsupported public key: %T", pub)
+ 	}
+@@ -221,6 +234,20 @@ func signatureSchemesForPublicKey(version uint16, pub crypto.PublicKey) []Signat
+ 		return sigAlgs
+ 	case ed25519.PublicKey:
+ 		return []SignatureScheme{Ed25519}
++	case *mldsa.PublicKey:
++		if version < VersionTLS13 {
++			return nil
++		}
++		switch pub.Parameters() {
++		case mldsa.MLDSA44():
++			return []SignatureScheme{MLDSA44}
++		case mldsa.MLDSA65():
++			return []SignatureScheme{MLDSA65}
++		case mldsa.MLDSA87():
++			return []SignatureScheme{MLDSA87}
++		default:
++			return nil
++		}
+ 	default:
+ 		return nil
+ 	}
+@@ -297,6 +324,8 @@ func unsupportedCertificateError(cert *Certificate) error {
+ 	case *rsa.PublicKey:
+ 		return fmt.Errorf("tls: certificate RSA key size too small for supported signature algorithms")
+ 	case ed25519.PublicKey:
++	case *mldsa.PublicKey:
++		return errors.New("tls: ML-DSA certificates require TLS 1.3")
+ 	default:
+ 		return fmt.Errorf("tls: unsupported certificate key (%T)", pub)
+ 	}
+diff --git a/common.go b/common.go
+index ad7cf77..165f83f 100644
+--- a/common.go
++++ b/common.go
+@@ -28,6 +28,7 @@ import (
+ 	_ "unsafe" // for linkname
+ 
+ 	"github.com/metacubex/utls/internal/fips140tls"
++	"github.com/metacubex/utls/internal/mldsa"
+ )
+ 
+ const (
+@@ -220,11 +221,12 @@ const (
+ 	signatureECDSA
+ 	signatureEd25519
+ 	signatureEdDilithium3
++	signatureMLDSA
+ )
+ 
+ // directSigning is a standard Hash value that signals that no pre-hashing
+ // should be performed, and that the input should be signed directly. It is the
+-// hash function associated with the Ed25519 signature scheme.
++// hash function associated with the Ed25519 and ML-DSA signature schemes.
+ var directSigning crypto.Hash = 0
+ 
+ // helloRetryRequestRandom is set as the Random value of a ServerHello
+@@ -1848,21 +1850,36 @@ var testingOnlySupportedSignatureAlgorithms []SignatureScheme
+ // supportedSignatureAlgorithms returns the supported signature algorithms for
+ // the given minimum TLS version, to advertise in ClientHello and
+ // CertificateRequest messages.
+-func supportedSignatureAlgorithms(minVers uint16) []SignatureScheme {
++func supportedSignatureAlgorithms(vers uint16) []SignatureScheme {
++	return supportedSignatureAlgorithmsForRange(vers, vers)
++}
++
++func supportedSignatureAlgorithmsForRange(minVers, maxVers uint16) []SignatureScheme {
+ 	sigAlgs := defaultSupportedSignatureAlgorithms()
+ 	if testingOnlySupportedSignatureAlgorithms != nil {
+ 		sigAlgs = slices.Clone(testingOnlySupportedSignatureAlgorithms)
+ 	}
+ 	return slices.DeleteFunc(sigAlgs, func(s SignatureScheme) bool {
++		if isMLDSASignatureScheme(s) {
++			return isDisabledSignatureAlgorithm(maxVers, s, false)
++		}
+ 		return isDisabledSignatureAlgorithm(minVers, s, false)
+ 	})
+ }
+ 
++func isMLDSASignatureScheme(s SignatureScheme) bool {
++	return s == MLDSA44 || s == MLDSA65 || s == MLDSA87
++}
++
+ func isDisabledSignatureAlgorithm(version uint16, s SignatureScheme, isCert bool) bool {
+ 	if fips140tls.Required() && !slices.Contains(allowedSignatureAlgorithmsFIPS, s) {
+ 		return true
+ 	}
+ 
++	if isMLDSASignatureScheme(s) {
++		return !mldsa.Supported || (!isCert && version < VersionTLS13)
++	}
++
+ 	// For the _cert extension we include all algorithms, including SHA-1 and
+ 	// PKCS#1 v1.5, because it's more likely that something on our side will be
+ 	// willing to accept a *-with-SHA1 certificate (e.g. with a custom
+diff --git a/defaults.go b/defaults.go
+index 807bc1f..646fb47 100644
+--- a/defaults.go
++++ b/defaults.go
+@@ -38,6 +38,9 @@ func defaultCurvePreferences() []CurveID {
+ // Note that in TLS 1.2, the ECDSA algorithms are not constrained to P-256, etc.
+ func defaultSupportedSignatureAlgorithms() []SignatureScheme {
+ 	return []SignatureScheme{
++		MLDSA44,
++		MLDSA65,
++		MLDSA87,
+ 		PSSWithSHA256,
+ 		ECDSAWithP256AndSHA256,
+ 		Ed25519,
+diff --git a/handshake_client.go b/handshake_client.go
+index 7806e5d..df612e3 100644
+--- a/handshake_client.go
++++ b/handshake_client.go
+@@ -24,6 +24,7 @@ import (
+ 
+ 	"github.com/metacubex/utls/hpke"
+ 	"github.com/metacubex/utls/internal/fips140tls"
++	"github.com/metacubex/utls/internal/mldsa"
+ 	"github.com/metacubex/utls/internal/tls13"
+ )
+ 
+@@ -123,7 +124,7 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
+ 	}
+ 
+ 	if maxVersion >= VersionTLS12 {
+-		hello.supportedSignatureAlgorithms = supportedSignatureAlgorithms(minVersion)
++		hello.supportedSignatureAlgorithms = supportedSignatureAlgorithmsForRange(minVersion, maxVersion)
+ 		hello.supportedSignatureAlgorithmsCert = supportedSignatureAlgorithmsCert()
+ 	}
+ 
+@@ -1274,7 +1275,11 @@ func (c *Conn) verifyServerCertificate(certificates [][]byte) error {
+ 
+ 	switch certs[0].PublicKey.(type) {
+ 	case *rsa.PublicKey, *ecdsa.PublicKey, ed25519.PublicKey:
+-		break
++	case *mldsa.PublicKey:
++		if c.vers < VersionTLS13 {
++			c.sendAlert(alertIllegalParameter)
++			return errors.New("tls: server's certificate uses ML-DSA, which requires TLS 1.3")
++		}
+ 	default:
+ 		c.sendAlert(alertUnsupportedCertificate)
+ 		return fmt.Errorf("tls: server's certificate contains an unsupported type of public key: %T", certs[0].PublicKey)
+diff --git a/internal/mldsa/mldsa_go127.go b/internal/mldsa/mldsa_go127.go
+new file mode 100644
+index 0000000..285605e
+--- /dev/null
++++ b/internal/mldsa/mldsa_go127.go
+@@ -0,0 +1,32 @@
++// Copyright 2026 The uTLS Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build go1.27
++
++// Package mldsa stands in for crypto/mldsa so the module builds with Go 1.20.
++// From Go 1.27 its types are aliases of the standard library ones, so the keys
++// crypto/x509 returns match the type switches in the TLS code.
++package mldsa
++
++import "crypto/mldsa"
++
++// Supported reports whether ML-DSA certificates can be used.
++const Supported = true
++
++type (
++	PublicKey  = mldsa.PublicKey
++	PrivateKey = mldsa.PrivateKey
++	Parameters = mldsa.Parameters
++	Options    = mldsa.Options
++)
++
++func MLDSA44() Parameters { return mldsa.MLDSA44() }
++func MLDSA65() Parameters { return mldsa.MLDSA65() }
++func MLDSA87() Parameters { return mldsa.MLDSA87() }
++
++func GenerateKey(params Parameters) (*PrivateKey, error) { return mldsa.GenerateKey(params) }
++
++func Verify(pk *PublicKey, message, signature []byte, opts *Options) error {
++	return mldsa.Verify(pk, message, signature, opts)
++}
+diff --git a/internal/mldsa/mldsa_stub.go b/internal/mldsa/mldsa_stub.go
+new file mode 100644
+index 0000000..154dc8d
+--- /dev/null
++++ b/internal/mldsa/mldsa_stub.go
+@@ -0,0 +1,58 @@
++// Copyright 2026 The uTLS Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build !go1.27
++
++// Package mldsa stands in for crypto/mldsa so the module builds with Go 1.20.
++// Before Go 1.27 the standard library has no ML-DSA: crypto/x509 never returns
++// these key types, so the TLS code paths that switch on them are unreachable
++// and every operation here reports that ML-DSA is unavailable.
++package mldsa
++
++import (
++	"crypto"
++	"errors"
++	"io"
++)
++
++// Supported reports whether ML-DSA certificates can be used.
++const Supported = false
++
++var errUnsupported = errors.New("mldsa: ML-DSA certificates require Go 1.27 or later")
++
++// Parameters names an ML-DSA parameter set.
++type Parameters struct{ name string }
++
++func (p Parameters) String() string { return p.name }
++
++func MLDSA44() Parameters { return Parameters{"ML-DSA-44"} }
++func MLDSA65() Parameters { return Parameters{"ML-DSA-65"} }
++func MLDSA87() Parameters { return Parameters{"ML-DSA-87"} }
++
++// Options mirrors crypto/mldsa.Options.
++type Options struct {
++	Context string
++}
++
++// PublicKey is never produced before Go 1.27.
++type PublicKey struct{ params Parameters }
++
++func (pk *PublicKey) Parameters() Parameters { return pk.params }
++
++func (pk *PublicKey) Equal(x crypto.PublicKey) bool { return false }
++
++// PrivateKey is never produced before Go 1.27.
++type PrivateKey struct{ pub PublicKey }
++
++func (sk *PrivateKey) PublicKey() *PublicKey { return &sk.pub }
++
++func (sk *PrivateKey) Public() crypto.PublicKey { return &sk.pub }
++
++func (sk *PrivateKey) Sign(io.Reader, []byte, crypto.SignerOpts) ([]byte, error) {
++	return nil, errUnsupported
++}
++
++func GenerateKey(Parameters) (*PrivateKey, error) { return nil, errUnsupported }
++
++func Verify(*PublicKey, []byte, []byte, *Options) error { return errUnsupported }
+diff --git a/mldsa_go127_test.go b/mldsa_go127_test.go
+new file mode 100644
+index 0000000..9bc28f1
+--- /dev/null
++++ b/mldsa_go127_test.go
+@@ -0,0 +1,94 @@
++//go:build go1.27
++
++package tls
++
++import (
++	"crypto/rand"
++	stdtls "crypto/tls"
++	"crypto/x509"
++	"encoding/pem"
++	"math/big"
++	"testing"
++	"time"
++
++	"github.com/metacubex/utls/internal/fips140tls"
++	"github.com/metacubex/utls/internal/mldsa"
++)
++
++func TestMLDSATLS13Handshake(t *testing.T) {
++	if fips140tls.Required() {
++		t.Skip("ML-DSA is outside the current uTLS FIPS allowlist")
++	}
++	for _, tc := range []struct {
++		scheme SignatureScheme
++		params mldsa.Parameters
++	}{
++		{MLDSA44, mldsa.MLDSA44()},
++		{MLDSA65, mldsa.MLDSA65()},
++		{MLDSA87, mldsa.MLDSA87()},
++	} {
++		t.Run(tc.scheme.String(), func(t *testing.T) {
++			key, err := mldsa.GenerateKey(tc.params)
++			if err != nil {
++				t.Fatal(err)
++			}
++			now := time.Now()
++			template := &x509.Certificate{
++				SerialNumber:          big.NewInt(1),
++				DNSNames:              []string{"review"},
++				NotBefore:             now.Add(-time.Hour),
++				NotAfter:              now.Add(time.Hour),
++				KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
++				IsCA:                  true,
++				BasicConstraintsValid: true,
++			}
++			der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
++			if err != nil {
++				t.Fatal(err)
++			}
++			keyDER, err := x509.MarshalPKCS8PrivateKey(key)
++			if err != nil {
++				t.Fatal(err)
++			}
++			cert, err := X509KeyPair(
++				pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
++				pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER}),
++			)
++			if err != nil {
++				t.Fatal(err)
++			}
++			leaf, err := x509.ParseCertificate(der)
++			if err != nil {
++				t.Fatal(err)
++			}
++			roots := x509.NewCertPool()
++			roots.AddCert(leaf)
++
++			for _, id := range []ClientHelloID{HelloGolang, HelloChrome_Auto, HelloEdge_Auto} {
++				t.Run(id.Str(), func(t *testing.T) {
++					clientConn, serverConn := localPipe(t)
++					client := UClient(clientConn, &Config{RootCAs: roots, ServerName: "review"}, id)
++					server := stdtls.Server(serverConn, &stdtls.Config{
++						MinVersion:             stdtls.VersionTLS13,
++						SessionTicketsDisabled: true,
++						Certificates: []stdtls.Certificate{{
++							Certificate: cert.Certificate,
++							PrivateKey:  cert.PrivateKey,
++						}},
++					})
++					serverErr := make(chan error, 1)
++					go func() { serverErr <- server.Handshake() }()
++					if err := client.Handshake(); err != nil {
++						t.Fatalf("client handshake: %v", err)
++					}
++					if err := <-serverErr; err != nil {
++						t.Fatalf("server handshake: %v", err)
++					}
++					if client.peerSigAlg != tc.scheme {
++						t.Fatalf("negotiated %v, want %v", client.peerSigAlg, tc.scheme)
++					}
++				})
++			}
++		})
++	}
++}
+diff --git a/tls.go b/tls.go
+index ac979a1..88a0ba5 100644
+--- a/tls.go
++++ b/tls.go
+@@ -36,6 +36,8 @@ import (
+ 	"net"
+ 	"os"
+ 	"strings"
++
++	"github.com/metacubex/utls/internal/mldsa"
+ )
+ 
+ // Server returns a new TLS server side connection
+@@ -354,6 +356,14 @@ func X509KeyPair(certPEMBlock, keyPEMBlock []byte) (Certificate, error) {
+ 		if !priv.Public().(ed25519.PublicKey).Equal(pub) {
+ 			return fail(errors.New("tls: private key does not match public key"))
+ 		}
++	case *mldsa.PublicKey:
++		priv, ok := cert.PrivateKey.(*mldsa.PrivateKey)
++		if !ok {
++			return fail(errors.New("tls: private key type does not match public key type"))
++		}
++		if !priv.PublicKey().Equal(pub) {
++			return fail(errors.New("tls: private key does not match public key"))
++		}
+ 	default:
+ 		return fail(errors.New("tls: unknown public key algorithm"))
+ 	}
+@@ -370,7 +380,7 @@ func parsePrivateKey(der []byte) (crypto.PrivateKey, error) {
+ 	}
+ 	if key, err := x509.ParsePKCS8PrivateKey(der); err == nil {
+ 		switch key := key.(type) {
+-		case *rsa.PrivateKey, *ecdsa.PrivateKey, ed25519.PrivateKey:
++		case *rsa.PrivateKey, *ecdsa.PrivateKey, ed25519.PrivateKey, *mldsa.PrivateKey:
+ 			return key, nil
+ 		default:
+ 			return nil, errors.New("tls: found unknown private key type in PKCS#8 wrapping")
+diff --git a/u_browser_profiles_test.go b/u_browser_profiles_test.go
+index 9e6d763..65de6e9 100644
+--- a/u_browser_profiles_test.go
++++ b/u_browser_profiles_test.go
+@@ -279,6 +279,28 @@ func TestShuffleChromeTLSExtensions(t *testing.T) {
+ 	}
+ }
+ 
++func TestBrowserMLDSASignatureAlgorithmsOnWire(t *testing.T) {
++	want := []SignatureScheme{MLDSA44, MLDSA65, MLDSA87}
++	for _, id := range []ClientHelloID{HelloChrome_Auto, HelloEdge_Auto} {
++		t.Run(id.Str(), func(t *testing.T) {
++			conn := buildTestClientHello(t, id)
++			var hello clientHelloMsg
++			if !hello.unmarshal(conn.HandshakeState.Hello.Raw) {
++				t.Fatal("cannot decode ClientHello")
++			}
++			var got []SignatureScheme
++			for _, scheme := range hello.supportedSignatureAlgorithms {
++				if isMLDSASignatureScheme(scheme) {
++					got = append(got, scheme)
++				}
++			}
++			if !reflect.DeepEqual(got, want) {
++				t.Fatalf("advertised ML-DSA schemes = %v, want %v", got, want)
++			}
++		})
++	}
++}
++
+ func TestEdge157Profile(t *testing.T) {
+ 	if HelloEdge_Auto != HelloEdge_157 {
+ 		t.Fatalf("HelloEdge_Auto = %s, want %s", HelloEdge_Auto.Str(), HelloEdge_157.Str())
+diff --git a/u_handshake_client.go b/u_handshake_client.go
+index 790a003..4460c22 100644
+--- a/u_handshake_client.go
++++ b/u_handshake_client.go
+@@ -250,7 +250,7 @@ func (c *Conn) makeClientHelloForApplyPreset() (*clientHelloMsg, *keySharePrivat
+ 	}
+ 
+ 	if maxVersion >= VersionTLS12 {
+-		hello.supportedSignatureAlgorithms = supportedSignatureAlgorithms(minVersion)
++		hello.supportedSignatureAlgorithms = supportedSignatureAlgorithmsForRange(minVersion, maxVersion)
+ 		hello.supportedSignatureAlgorithmsCert = supportedSignatureAlgorithmsCert()
+ 	}
+ 

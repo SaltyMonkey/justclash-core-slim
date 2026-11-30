@@ -1,0 +1,71 @@
+Preserve GeoIP DAT filename during MMDB lookup.
+
+Previously C.Path.MMDB() overwrote C.GeoipName with the discovered MMDB
+filename ("Country.mmdb", "geoip.db", or "geoip.metadb"), breaking
+subsequent GeoIP.dat lookups and GeoIP database verification/updates.
+
+Source: https://github.com/MetaCubeX/mihomo/pull/3275
+Added downstream unit test constant/path_mmdb_test.go.
+
+diff --git a/constant/path.go b/constant/path.go
+index f2463a4..6e4193a 100644
+--- a/constant/path.go
++++ b/constant/path.go
+@@ -136,7 +136,6 @@ func (p *path) MMDB() string {
+ 			if strings.EqualFold(fi.Name(), "Country.mmdb") ||
+ 				strings.EqualFold(fi.Name(), "geoip.db") ||
+ 				strings.EqualFold(fi.Name(), "geoip.metadb") {
+-				GeoipName = fi.Name()
+ 				return P.Join(p.homeDir, fi.Name())
+ 			}
+ 		}
+diff --git a/constant/path_mmdb_test.go b/constant/path_mmdb_test.go
+new file mode 100644
+index 0000000..6fe13e3
+--- /dev/null
++++ b/constant/path_mmdb_test.go
+@@ -0,0 +1,44 @@
++package constant
++
++import (
++	"os"
++	P "path"
++	"path/filepath"
++	"testing"
++)
++
++func TestMMDBPreservesGeoipName(t *testing.T) {
++	previousHome := Path.HomeDir()
++	previousGeoipName := GeoipName
++	t.Cleanup(func() {
++		SetHomeDir(previousHome)
++		GeoipName = previousGeoipName
++	})
++
++	for _, mmdbFile := range []string{"Country.mmdb", "geoip.db", "geoip.metadb"} {
++		t.Run(mmdbFile, func(t *testing.T) {
++			home := t.TempDir()
++			SetHomeDir(home)
++			GeoipName = "GeoIP.dat"
++
++			if err := os.WriteFile(filepath.Join(home, mmdbFile), []byte("mmdb"), 0o600); err != nil {
++				t.Fatal(err)
++			}
++
++			gotMMDB := Path.MMDB()
++			wantMMDB := P.Join(home, mmdbFile)
++			if gotMMDB != wantMMDB {
++				t.Fatalf("Path.MMDB() = %q, want %q", gotMMDB, wantMMDB)
++			}
++			if GeoipName != "GeoIP.dat" {
++				t.Fatalf("GeoipName mutated to %q, want %q", GeoipName, "GeoIP.dat")
++			}
++
++			gotGeoIP := Path.GeoIP()
++			wantGeoIP := P.Join(home, "GeoIP.dat")
++			if gotGeoIP != wantGeoIP {
++				t.Fatalf("Path.GeoIP() = %q, want %q", gotGeoIP, wantGeoIP)
++			}
++		})
++	}
++}

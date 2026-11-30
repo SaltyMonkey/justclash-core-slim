@@ -1,0 +1,915 @@
+Cache GEOSITE matchers per rule by cache generation.
+
+Each GEOSITE rule stores an immutable matcher/generation reference so domain
+matching avoids repeated global cache lookups and per-lookup allocations while
+retaining reload invalidation semantics via ClearGeoSiteCache.
+
+Source: https://github.com/MetaCubeX/mihomo/pull/3433
+Pinned revision: 2c49f6e76f4cb4df22d1e1115a67feac196f26c3
+
+Keep PR #3433's geodata changes and tests unchanged; extract the per-rule
+matcher reference into rules/common/geosite_cache.go so the diff to
+rules/common/geosite.go does not touch the import block and applies cleanly
+across both stable and Alpha upstream trees.
+
+diff --git a/component/geodata/geosite_fixture_test.go b/component/geodata/geosite_fixture_test.go
+new file mode 100644
+index 0000000..0b916fb
+--- /dev/null
++++ b/component/geodata/geosite_fixture_test.go
+@@ -0,0 +1,135 @@
++package geodata_test
++
++import (
++	"fmt"
++	"os"
++	"path/filepath"
++	"sync/atomic"
++	"testing"
++
++	"github.com/metacubex/mihomo/component/geodata"
++	_ "github.com/metacubex/mihomo/component/geodata/memconservative"
++	"github.com/metacubex/mihomo/component/geodata/router"
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/log"
++	RC "github.com/metacubex/mihomo/rules/common"
++	"google.golang.org/protobuf/proto"
++)
++
++type geositeLoader struct {
++	geodata.Loader
++	calls *atomic.Int64
++}
++
++func (l *geositeLoader) LoadSiteByPath(filename, list string) ([]*router.Domain, error) {
++	l.calls.Add(1)
++	return l.Loader.LoadSiteByPath(filename, list)
++}
++func geositeWrite(t testing.TB, path, prefix string, categories, records int) {
++	t.Helper()
++	data := &router.GeoSiteList{Entry: []*router.GeoSite{{CountryCode: "CN", Domain: []*router.Domain{{Type: router.Domain_Domain, Value: "cn.matrix.invalid"}}}}}
++	for category := 0; category < categories; category++ {
++		entry := &router.GeoSite{CountryCode: fmt.Sprintf("MATRIX%d", category)}
++		for i := 0; i < records; i++ {
++			attr := "a"
++			if i%2 != 0 {
++				attr = "b"
++			}
++			entry.Domain = append(entry.Domain, &router.Domain{Type: router.Domain_Domain, Value: fmt.Sprintf("%s%d.matrix%d.invalid", prefix, i, category), Attribute: []*router.Domain_Attribute{{Key: attr, TypedValue: &router.Domain_Attribute_BoolValue{BoolValue: true}}}})
++		}
++		data.Entry = append(data.Entry, entry)
++	}
++	encoded, err := proto.Marshal(data)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err = os.WriteFile(path, encoded, 0600); err != nil {
++		t.Fatal(err)
++	}
++}
++func geositeFixture(t testing.TB, categories, records int) (string, *atomic.Int64) {
++	t.Helper()
++	dir := t.TempDir()
++	path := filepath.Join(dir, C.GeositeName)
++	geositeWrite(t, path, "old", categories, records)
++	home, loader, matcher, level := C.Path.HomeDir(), geodata.LoaderName(), geodata.SiteMatcherName(), log.Level()
++	calls := new(atomic.Int64)
++	geodata.RegisterGeoDataLoaderImplementationCreator("geosite-test-file", func() geodata.LoaderImplementation {
++		inner, err := geodata.GetGeoDataLoader("memconservative")
++		if err != nil {
++			panic(err)
++		}
++		return &geositeLoader{Loader: inner, calls: calls}
++	})
++	C.SetHomeDir(dir)
++	geodata.SetLoader("geosite-test-file")
++	geodata.SetSiteMatcher("succinct")
++	log.SetLevel(log.ERROR)
++	geodata.ClearGeoSiteCache()
++	t.Cleanup(func() {
++		geodata.ClearGeoSiteCache()
++		C.SetHomeDir(home)
++		geodata.SetLoader(loader)
++		geodata.SetSiteMatcher(matcher)
++		log.SetLevel(level)
++	})
++	return path, calls
++}
++func TestGeoSiteReload(t *testing.T) {
++	path, _ := geositeFixture(t, 1, 100)
++	rule, err := RC.NewGEOSITE("matrix0", "DIRECT")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if !rule.MatchDomain("x.old0.matrix0.invalid") {
++		t.Fatal("initial rule did not match")
++	}
++	geositeWrite(t, path, "new", 1, 100)
++	geodata.ClearGeoSiteCache()
++	if rule.MatchDomain("x.old0.matrix0.invalid") || !rule.MatchDomain("x.new0.matrix0.invalid") {
++		t.Fatal("rule retained matcher after data cache reset")
++	}
++}
++func BenchmarkGeoSiteMatch(b *testing.B) {
++	geositeFixture(b, 1, 1000)
++	for _, key := range []string{"matrix0", "MATRIX0", "matrix0@a"} {
++		for _, direct := range []bool{false, true} {
++			for _, parallel := range []bool{false, true} {
++				b.Run(fmt.Sprintf("%s/direct%v/parallel%v", key, direct, parallel), func(b *testing.B) {
++					rule, err := RC.NewGEOSITE(key, "DIRECT")
++					if err != nil {
++						b.Fatal(err)
++					}
++					matcher, err := rule.GetDomainMatcher()
++					if err != nil {
++						b.Fatal(err)
++					}
++					check := func() bool {
++						if direct {
++							return matcher.ApplyDomain("x.old0.matrix0.invalid")
++						}
++						return rule.MatchDomain("x.old0.matrix0.invalid")
++					}
++					b.ReportAllocs()
++					b.ResetTimer()
++					if parallel {
++						b.RunParallel(func(pb *testing.PB) {
++							for pb.Next() {
++								if !check() {
++									b.Error("lost match")
++									return
++								}
++							}
++						})
++					} else {
++						for i := 0; i < b.N; i++ {
++							if !check() {
++								b.Fatal("lost match")
++							}
++						}
++					}
++				})
++			}
++		}
++	}
++}
+diff --git a/component/geodata/geosite_generation_test.go b/component/geodata/geosite_generation_test.go
+new file mode 100644
+index 0000000..e46614b
+--- /dev/null
++++ b/component/geodata/geosite_generation_test.go
+@@ -0,0 +1,184 @@
++package geodata
++
++import (
++	"errors"
++	"runtime"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/component/geodata/router"
++)
++
++type generationTestLoader struct {
++	LoaderImplementation
++	load func(string) ([]*router.Domain, error)
++}
++
++func (l *generationTestLoader) LoadSiteByPath(_ string, list string) ([]*router.Domain, error) {
++	return l.load(list)
++}
++func generationTestFixture(t *testing.T, load func(string) ([]*router.Domain, error)) {
++	t.Helper()
++	oldLoader, oldMatcher := LoaderName(), SiteMatcherName()
++	RegisterGeoDataLoaderImplementationCreator("resource-generation", func() LoaderImplementation { return &generationTestLoader{load: load} })
++	SetLoader("resource-generation")
++	SetSiteMatcher("succinct")
++	ClearGeoSiteCache()
++	t.Cleanup(func() { SetLoader(oldLoader); SetSiteMatcher(oldMatcher); ClearGeoSiteCache() })
++}
++func generationDomains(name string) []*router.Domain {
++	return []*router.Domain{{Type: router.Domain_Domain, Value: name}}
++}
++func TestGeoSiteOldBuildCannotPoisonNewGeneration(t *testing.T) {
++	started, release := make(chan struct{}), make(chan struct{})
++	var once sync.Once
++	defer once.Do(func() { close(release) })
++	var calls atomic.Int64
++	generationTestFixture(t, func(string) ([]*router.Domain, error) {
++		if calls.Add(1) == 1 {
++			close(started)
++			<-release
++			return generationDomains("old.invalid"), nil
++		}
++		return generationDomains("new.invalid"), nil
++	})
++	type result struct {
++		matcher    router.DomainMatcher
++		generation uint64
++		err        error
++	}
++	old := make(chan result, 1)
++	oldGeneration := GeoSiteCacheGeneration()
++	go func() { m, g, e := LoadGeoSiteMatcherWithGeneration("test"); old <- result{m, g, e} }()
++	select {
++	case <-started:
++	case <-time.After(time.Second):
++		t.Fatal("old build not started")
++	}
++	ClearGeoSiteCache()
++	newGeneration := GeoSiteCacheGeneration()
++	fresh, generation, err := LoadGeoSiteMatcherWithGeneration("test")
++	if err != nil || generation != newGeneration || generation == oldGeneration || !fresh.ApplyDomain("new.invalid") {
++		t.Fatal("new generation did not build independently", generation, err)
++	}
++	once.Do(func() { close(release) })
++	select {
++	case got := <-old:
++		if got.err != nil || got.generation != oldGeneration || !got.matcher.ApplyDomain("old.invalid") {
++			t.Fatal("old build mislabeled", got.generation, got.err)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("old build stuck")
++	}
++	again, generation, err := LoadGeoSiteMatcherWithGeneration("test")
++	if err != nil || generation != newGeneration || again.ApplyDomain("old.invalid") || !again.ApplyDomain("new.invalid") {
++		t.Fatal("late old build poisoned current cache", err)
++	}
++}
++func TestGeoSiteSharedFailureCanRetry(t *testing.T) {
++	gate := make(chan struct{})
++	var release sync.Once
++	defer release.Do(func() { close(gate) })
++	var fail atomic.Bool
++	fail.Store(true)
++	generationTestFixture(t, func(string) ([]*router.Domain, error) {
++		if fail.Load() {
++			<-gate
++			return nil, errors.New("synthetic decode failure")
++		}
++		return generationDomains("success.invalid"), nil
++	})
++	var wg, ready sync.WaitGroup
++	ready.Add(32)
++	start := make(chan struct{})
++	for i := 0; i < 32; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			ready.Done()
++			<-start
++			if _, err := LoadGeoSiteMatcher("retry"); err == nil {
++				t.Error("failure lost")
++			}
++		}()
++	}
++	ready.Wait()
++	close(start)
++	// A held loader allows concurrent requests to join; late failures must also
++	// remain retryable. No cached error may survive the completed burst.
++	time.Sleep(10 * time.Millisecond)
++	release.Do(func() { close(gate) })
++	wg.Wait()
++	fail.Store(false)
++	matcher, err := LoadGeoSiteMatcher("retry")
++	if err != nil || !matcher.ApplyDomain("success.invalid") {
++		t.Fatal("failure stuck in success cache", err)
++	}
++}
++func TestGeoSiteGenerationConcurrentClear(t *testing.T) {
++	generationTestFixture(t, func(string) ([]*router.Domain, error) { return generationDomains("stable.invalid"), nil })
++	var wg sync.WaitGroup
++	for i := 0; i < 8; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for j := 0; j < 100; j++ {
++				matcher, _, err := LoadGeoSiteMatcherWithGeneration("test")
++				if err != nil || !matcher.ApplyDomain("stable.invalid") {
++					t.Error("concurrent load failed", err)
++				}
++			}
++		}()
++	}
++	for i := 0; i < 100; i++ {
++		ClearGeoSiteCache()
++	}
++	wg.Wait()
++}
++func TestGeoSiteRetiredStateNotHeldByMatcher(t *testing.T) {
++	generationTestFixture(t, func(string) ([]*router.Domain, error) { return generationDomains("retained.invalid"), nil })
++	retired := make(chan struct{})
++	matcher := func() router.DomainMatcher {
++		matcher, err := LoadGeoSiteMatcher("test")
++		if err != nil {
++			t.Fatal(err)
++		}
++		runtime.SetFinalizer(geoSiteState.Load(), func(*geoSiteCache) { close(retired) })
++		ClearGeoSiteCache()
++		return matcher
++	}()
++	deadline := time.Now().Add(3 * time.Second)
++	for time.Now().Before(deadline) {
++		runtime.GC()
++		if !matcher.ApplyDomain("retained.invalid") {
++			t.Fatal("retained matcher changed")
++		}
++		select {
++		case <-retired:
++			runtime.KeepAlive(matcher)
++			return
++		default:
++			time.Sleep(time.Millisecond)
++		}
++	}
++	runtime.KeepAlive(matcher)
++	t.Fatal("matcher retained retired raw cache generation")
++}
++
++func TestGeoSiteMatcherConstructionFailureIsNotCached(t *testing.T) {
++	generationTestFixture(t, func(string) ([]*router.Domain, error) {
++		return []*router.Domain{{Type: router.Domain_Type(999), Value: "unknown.invalid"}}, nil
++	})
++	SetSiteMatcher("mph")
++	if _, err := LoadGeoSiteMatcher("unknown"); err == nil {
++		t.Fatal("MPH accepted an unsupported domain type")
++	}
++	// The legacy succinct builder ignores unknown domain types. Switching the
++	// builder without Clear must not recover an error cached by the failed build.
++	SetSiteMatcher("succinct")
++	if matcher, err := LoadGeoSiteMatcher("unknown"); err != nil || matcher == nil {
++		t.Fatal("matcher construction failure retained", err)
++	}
++}
+diff --git a/component/geodata/geosite_order_test.go b/component/geodata/geosite_order_test.go
+new file mode 100644
+index 0000000..d59af28
+--- /dev/null
++++ b/component/geodata/geosite_order_test.go
+@@ -0,0 +1,161 @@
++package geodata_test
++
++import (
++	"runtime"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/component/geodata"
++	"github.com/metacubex/mihomo/component/geodata/router"
++	"github.com/metacubex/mihomo/config"
++	// Supplies config.temporaryUpdateGeneral through its existing linkname.
++	_ "github.com/metacubex/mihomo/hub/executor"
++	RC "github.com/metacubex/mihomo/rules/common"
++)
++
++type observedGeoSiteLoader struct {
++	geodata.Loader
++	observe func(string, []*router.Domain)
++}
++
++func (l *observedGeoSiteLoader) LoadSiteByPath(path, list string) ([]*router.Domain, error) {
++	domains, err := l.Loader.LoadSiteByPath(path, list)
++	if err == nil {
++		l.observe(list, domains)
++	}
++	return domains, err
++}
++func observeGeoSiteLoads(t *testing.T, observe func(string, []*router.Domain)) {
++	t.Helper()
++	underlying := geodata.LoaderName()
++	geodata.RegisterGeoDataLoaderImplementationCreator("geosite-observed", func() geodata.LoaderImplementation {
++		loader, err := geodata.GetGeoDataLoader(underlying)
++		if err != nil {
++			panic(err)
++		}
++		return &observedGeoSiteLoader{Loader: loader, observe: observe}
++	})
++	geodata.SetLoader("geosite-observed")
++}
++func TestGeoSiteLateRuleReference(t *testing.T) {
++	path, _ := geositeFixture(t, 1, 20)
++	rule, err := RC.NewGEOSITE("matrix0", "DIRECT")
++	if err != nil {
++		t.Fatal(err)
++	}
++	started, gate := make(chan struct{}), make(chan struct{})
++	var release sync.Once
++	defer release.Do(func() { close(gate) })
++	var calls atomic.Int32
++	observeGeoSiteLoads(t, func(list string, _ []*router.Domain) {
++		if strings.EqualFold(list, "matrix0") && calls.Add(1) == 1 {
++			close(started)
++			<-gate
++		}
++	})
++	geodata.ClearGeoSiteCache()
++	type result struct {
++		matcher router.DomainMatcher
++		err     error
++	}
++	old := make(chan result, 1)
++	go func() { m, e := rule.GetDomainMatcher(); old <- result{m, e} }()
++	select {
++	case <-started:
++	case <-time.After(time.Second):
++		t.Fatal("old rule load missing")
++	}
++	geositeWrite(t, path, "new", 1, 20)
++	geodata.ClearGeoSiteCache()
++	fresh, err := rule.GetDomainMatcher()
++	if err != nil || !fresh.ApplyDomain("new0.matrix0.invalid") {
++		t.Fatal("new reference missing", err)
++	}
++	release.Do(func() { close(gate) })
++	select {
++	case got := <-old:
++		if got.err != nil || !got.matcher.ApplyDomain("old0.matrix0.invalid") {
++			t.Fatal("old generation mislabeled", got.err)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("late rule load stuck")
++	}
++	after, err := rule.GetDomainMatcher()
++	if err != nil || after.ApplyDomain("old0.matrix0.invalid") || !after.ApplyDomain("new0.matrix0.invalid") || calls.Load() != 2 {
++		t.Fatal("late old reference replaced the current generation", err, calls.Load())
++	}
++}
++func TestGeoSiteFailedConfigParseRestoresSettings(t *testing.T) {
++	geositeFixture(t, 1, 20)
++	rule, err := RC.NewGEOSITE("matrix0", "DIRECT")
++	if err != nil {
++		t.Fatal(err)
++	}
++	loader, matcher, generation := geodata.LoaderName(), geodata.SiteMatcherName(), geodata.GeoSiteCacheGeneration()
++	raw := config.DefaultRawConfig()
++	raw.GeodataLoader = "intentionally-missing-loader"
++	raw.GeositeMatcher = "mph"
++	raw.Rule = []string{"INTENTIONALLY-INVALID-RULE,example.invalid,DIRECT"}
++	if _, err := config.ParseRawConfig(raw); err == nil {
++		t.Fatal("invalid rule accepted")
++	}
++	if geodata.LoaderName() != loader || geodata.SiteMatcherName() != matcher || geodata.GeoSiteCacheGeneration() != generation || !rule.MatchDomain("old0.matrix0.invalid") {
++		t.Fatal("failed parse invalidated a running rule or failed to restore settings")
++	}
++}
++func TestGeoSiteRulesDoNotRetainRetiredRawGenerations(t *testing.T) {
++	geositeFixture(t, 1, 20)
++	built := make(chan chan struct{}, 8)
++	observeGeoSiteLoads(t, func(list string, domains []*router.Domain) {
++		if strings.EqualFold(list, "matrix0") {
++			done := make(chan struct{})
++			runtime.SetFinalizer(domains[0], func(*router.Domain) { close(done) })
++			built <- done
++		}
++	})
++	geodata.ClearGeoSiteCache()
++	active, err := RC.NewGEOSITE("matrix0", "DIRECT")
++	if err != nil {
++		t.Fatal(err)
++	}
++	inactive, err := RC.NewGEOSITE("matrix0@a", "DIRECT")
++	if err != nil {
++		t.Fatal(err)
++	}
++	retired := []chan struct{}{<-built}
++	for i := 0; i < 3; i++ {
++		geodata.ClearGeoSiteCache()
++		if !active.MatchDomain("old0.matrix0.invalid") {
++			t.Fatal("active rule lost match")
++		}
++		next := <-built
++		if i < 2 {
++			retired = append(retired, next)
++		}
++	}
++	deadline := time.Now().Add(3 * time.Second)
++	for len(retired) > 0 && time.Now().Before(deadline) {
++		runtime.GC()
++		pending := retired[:0]
++		for _, done := range retired {
++			select {
++			case <-done:
++			default:
++				pending = append(pending, done)
++			}
++		}
++		retired = pending
++		time.Sleep(time.Millisecond)
++	}
++	if len(retired) > 0 {
++		t.Fatal("live or inactive rules kept retired raw records", len(retired))
++	}
++	if !inactive.MatchDomain("old0.matrix0.invalid") || !active.MatchDomain("old0.matrix0.invalid") {
++		t.Fatal("retained rules unusable")
++	}
++	runtime.KeepAlive(active)
++	runtime.KeepAlive(inactive)
++}
+diff --git a/component/geodata/geosite_rule_generation_test.go b/component/geodata/geosite_rule_generation_test.go
+new file mode 100644
+index 0000000..d867244
+--- /dev/null
++++ b/component/geodata/geosite_rule_generation_test.go
+@@ -0,0 +1,57 @@
++package geodata_test
++
++import (
++	"sync"
++	"testing"
++
++	"github.com/metacubex/mihomo/component/geodata"
++	RC "github.com/metacubex/mihomo/rules/common"
++)
++
++func TestGeoSiteRuleSurvivesTemporarySettings(t *testing.T) {
++	geositeFixture(t, 1, 20)
++	rule, err := RC.NewGEOSITE("matrix0", "DIRECT")
++	if err != nil {
++		t.Fatal(err)
++	}
++	generation := geodata.GeoSiteCacheGeneration()
++	loader, matcher := geodata.LoaderName(), geodata.SiteMatcherName()
++	// These setters are used by temporary config parsing. A failed parse rolls
++	// them back; it must not invalidate already-running rule references.
++	geodata.SetLoader("resource-intentionally-missing")
++	geodata.SetSiteMatcher("mph")
++	if generation != geodata.GeoSiteCacheGeneration() || !rule.MatchDomain("old0.matrix0.invalid") {
++		t.Fatal("temporary parse invalidated existing rule")
++	}
++	geodata.SetLoader(loader)
++	geodata.SetSiteMatcher(matcher)
++	if generation != geodata.GeoSiteCacheGeneration() || !rule.MatchDomain("old0.matrix0.invalid") {
++		t.Fatal("rollback invalidated existing rule")
++	}
++}
++func TestGeoSiteRuleConcurrentReload(t *testing.T) {
++	geositeFixture(t, 1, 20)
++	rule, err := RC.NewGEOSITE("!matrix0@a", "DIRECT")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var wg sync.WaitGroup
++	for i := 0; i < 8; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for j := 0; j < 100; j++ {
++				if !rule.MatchDomain("unrelated.invalid") {
++					t.Error("negation changed")
++				}
++				if rule.MatchDomain("old0.matrix0.invalid") {
++					t.Error("attribute matcher changed")
++				}
++			}
++		}()
++	}
++	for i := 0; i < 100; i++ {
++		geodata.ClearGeoSiteCache()
++	}
++	wg.Wait()
++}
+diff --git a/component/geodata/utils.go b/component/geodata/utils.go
+index 5ea3a69..d95b81e 100644
+--- a/component/geodata/utils.go
++++ b/component/geodata/utils.go
+@@ -3,6 +3,8 @@ package geodata
+ import (
+ 	"fmt"
+ 	"strings"
++	"sync"
++	"sync/atomic"
+ 
+ 	"github.com/metacubex/mihomo/common/singleflight"
+ 	"github.com/metacubex/mihomo/component/geodata/router"
+@@ -11,6 +13,7 @@ import (
+ )
+ 
+ var (
++	geoSettingsMu  sync.Mutex
+ 	geoMode        bool
+ 	geoLoaderName  = "memconservative"
+ 	geoSiteMatcher = "succinct"
+@@ -23,10 +26,14 @@ func GeodataMode() bool {
+ }
+ 
+ func LoaderName() string {
++	geoSettingsMu.Lock()
++	defer geoSettingsMu.Unlock()
+ 	return geoLoaderName
+ }
+ 
+ func SiteMatcherName() string {
++	geoSettingsMu.Lock()
++	defer geoSettingsMu.Unlock()
+ 	return geoSiteMatcher
+ }
+ 
+@@ -38,10 +45,14 @@ func SetLoader(newLoader string) {
+ 	if newLoader == "memc" {
+ 		newLoader = "memconservative"
+ 	}
++	geoSettingsMu.Lock()
++	defer geoSettingsMu.Unlock()
+ 	geoLoaderName = newLoader
+ }
+ 
+ func SetSiteMatcher(newMatcher string) {
++	geoSettingsMu.Lock()
++	defer geoSettingsMu.Unlock()
+ 	switch newMatcher {
+ 	case "mph", "hybrid":
+ 		geoSiteMatcher = "mph"
+@@ -61,12 +72,74 @@ func Verify(name string) error {
+ 	}
+ }
+ 
+-var loadGeoSiteMatcherListSF = singleflight.Group[[]*router.Domain]{StoreResult: true}
+-var loadGeoSiteMatcherSF = singleflight.Group[router.DomainMatcher]{StoreResult: true}
++// A generation owns its successful results and in-flight builds. Old builds
++// can finish after ClearGeoSiteCache but cannot populate the new generation.
++// Settings retain their existing temporary-parse contract; only an explicit
++// cache clear advances the generation.
++type geoSiteCache struct {
++	generation   uint64
++	mu           sync.Mutex
++	domains      map[string][]*router.Domain
++	matchers     map[string]router.DomainMatcher
++	rawGroup     singleflight.Group[[]*router.Domain]
++	matcherGroup singleflight.Group[router.DomainMatcher]
++}
++
++func newGeoSiteCache(generation uint64) *geoSiteCache {
++	return &geoSiteCache{generation: generation, domains: make(map[string][]*router.Domain), matchers: make(map[string]router.DomainMatcher)}
++}
++
++var geoSiteState atomic.Pointer[geoSiteCache]
++
++func init() {
++	geoSiteState.Store(newGeoSiteCache(1))
++}
++
++// GeoSiteCacheGeneration changes only when ClearGeoSiteCache is called.
++func GeoSiteCacheGeneration() uint64 {
++	return geoSiteState.Load().generation
++}
++
++func (s *geoSiteCache) loadDomains(listName string) ([]*router.Domain, error) {
++	s.mu.Lock()
++	domains, ok := s.domains[listName]
++	s.mu.Unlock()
++	if ok {
++		return domains, nil
++	}
++	domains, err, _ := s.rawGroup.Do(listName, func() ([]*router.Domain, error) {
++		s.mu.Lock()
++		domains, ok := s.domains[listName]
++		s.mu.Unlock()
++		if ok {
++			return domains, nil
++		}
++		loader, err := GetGeoDataLoader(LoaderName())
++		if err != nil {
++			return nil, err
++		}
++		domains, err = loader.LoadGeoSite(listName)
++		if err == nil {
++			s.mu.Lock()
++			s.domains[listName] = domains
++			s.mu.Unlock()
++		}
++		return domains, err
++	})
++	return domains, err
++}
+ 
+ func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
++	matcher, _, err := LoadGeoSiteMatcherWithGeneration(countryCode)
++	return matcher, err
++}
++
++// LoadGeoSiteMatcherWithGeneration returns the generation actually used,
++// including when a clear races an in-flight build.
++func LoadGeoSiteMatcherWithGeneration(countryCode string) (router.DomainMatcher, uint64, error) {
++	state := geoSiteState.Load()
+ 	if countryCode == "" {
+-		return nil, fmt.Errorf("country code could not be empty")
++		return nil, state.generation, fmt.Errorf("country code could not be empty")
+ 	}
+ 
+ 	not := false
+@@ -74,7 +147,7 @@ func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
+ 		not = true
+ 		countryCode = countryCode[1:]
+ 		if countryCode == "" {
+-			return nil, fmt.Errorf("country code could not be empty")
++			return nil, state.generation, fmt.Errorf("country code could not be empty")
+ 		}
+ 	}
+ 	countryCode = strings.ToLower(countryCode)
+@@ -85,70 +158,77 @@ func LoadGeoSiteMatcher(countryCode string) (router.DomainMatcher, error) {
+ 	attrs := parseAttrs(attrVal)
+ 
+ 	if listName == "" {
+-		return nil, fmt.Errorf("empty listname in rule: %s", countryCode)
++		return nil, state.generation, fmt.Errorf("empty listname in rule: %s", countryCode)
+ 	}
+ 
+ 	matcherName := listName
+ 	if !attrs.IsEmpty() {
+ 		matcherName += "@" + attrs.String()
+ 	}
+-	matcher, err, shared := loadGeoSiteMatcherSF.Do(matcherName, func() (router.DomainMatcher, error) {
+-		log.Infoln("Load GeoSite rule: %s", matcherName)
+-		domains, err, shared := loadGeoSiteMatcherListSF.Do(listName, func() ([]*router.Domain, error) {
+-			geoLoader, err := GetGeoDataLoader(geoLoaderName)
++	state.mu.Lock()
++	matcher, cached := state.matchers[matcherName]
++	state.mu.Unlock()
++	var err error
++	if !cached {
++		matcher, err, _ = state.matcherGroup.Do(matcherName, func() (router.DomainMatcher, error) {
++			state.mu.Lock()
++			matcher, cached := state.matchers[matcherName]
++			state.mu.Unlock()
++			if cached {
++				return matcher, nil
++			}
++			log.Infoln("Load GeoSite rule: %s", matcherName)
++			domains, err := state.loadDomains(listName)
+ 			if err != nil {
+ 				return nil, err
+ 			}
+-			return geoLoader.LoadGeoSite(listName)
+-		})
+-		if err != nil {
+-			if !shared {
+-				loadGeoSiteMatcherListSF.Forget(listName) // don't store the error result
+-			}
+-			return nil, err
+-		}
+ 
+-		if attrs.IsEmpty() {
+-			if strings.Contains(countryCode, "@") {
+-				log.Warnln("empty attribute list: %s", countryCode)
+-			}
+-		} else {
+-			filteredDomains := make([]*router.Domain, 0, len(domains))
+-			hasAttrMatched := false
+-			for _, domain := range domains {
+-				if attrs.Match(domain) {
+-					hasAttrMatched = true
+-					filteredDomains = append(filteredDomains, domain)
++			if attrs.IsEmpty() {
++				if strings.Contains(countryCode, "@") {
++					log.Warnln("empty attribute list: %s", countryCode)
+ 				}
++			} else {
++				filteredDomains := make([]*router.Domain, 0, len(domains))
++				hasAttrMatched := false
++				for _, domain := range domains {
++					if attrs.Match(domain) {
++						hasAttrMatched = true
++						filteredDomains = append(filteredDomains, domain)
++					}
++				}
++				if !hasAttrMatched {
++					log.Warnln("attribute match no rule: geosite: %s", countryCode)
++				}
++				domains = filteredDomains
+ 			}
+-			if !hasAttrMatched {
+-				log.Warnln("attribute match no rule: geosite: %s", countryCode)
+-			}
+-			domains = filteredDomains
+-		}
+ 
+-		/**
+-		linear: linear algorithm
+-		matcher, err := router.NewDomainMatcher(domains)
+-		mph：minimal perfect hash algorithm
+-		*/
+-		if geoSiteMatcher == "mph" {
+-			return router.NewMphMatcherGroup(domains)
+-		} else {
+-			return router.NewSuccinctMatcherGroup(domains)
+-		}
+-	})
++			/**
++			linear: linear algorithm
++			matcher, err := router.NewDomainMatcher(domains)
++			mph：minimal perfect hash algorithm
++			*/
++			if SiteMatcherName() == "mph" {
++				matcher, err = router.NewMphMatcherGroup(domains)
++			} else {
++				matcher, err = router.NewSuccinctMatcherGroup(domains)
++			}
++			if err == nil {
++				state.mu.Lock()
++				state.matchers[matcherName] = matcher
++				state.mu.Unlock()
++			}
++			return matcher, err
++		})
++	}
+ 	if err != nil {
+-		if !shared {
+-			loadGeoSiteMatcherSF.Forget(matcherName) // don't store the error result
+-		}
+-		return nil, err
++		return nil, state.generation, err
+ 	}
++
+ 	if not {
+ 		matcher = router.NewNotDomainMatcherGroup(matcher)
+ 	}
+ 
+-	return matcher, nil
++	return matcher, state.generation, nil
+ }
+ 
+ var loadGeoIPMatcherSF = singleflight.Group[router.IPMatcher]{StoreResult: true}
+@@ -167,7 +247,7 @@ func LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
+ 
+ 	matcher, err, shared := loadGeoIPMatcherSF.Do(country, func() (router.IPMatcher, error) {
+ 		log.Infoln("Load GeoIP rule: %s", country)
+-		geoLoader, err := GetGeoDataLoader(geoLoaderName)
++		geoLoader, err := GetGeoDataLoader(LoaderName())
+ 		if err != nil {
+ 			return nil, err
+ 		}
+@@ -191,8 +271,9 @@ func LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
+ }
+ 
+ func ClearGeoSiteCache() {
+-	loadGeoSiteMatcherListSF.Reset()
+-	loadGeoSiteMatcherSF.Reset()
++	geoSettingsMu.Lock()
++	defer geoSettingsMu.Unlock()
++	geoSiteState.Store(newGeoSiteCache(geoSiteState.Load().generation + 1))
+ }
+ 
+ func ClearGeoIPCache() {
+diff --git a/rules/common/geosite.go b/rules/common/geosite.go
+index 58e0217..31da6f0 100644
+--- a/rules/common/geosite.go
++++ b/rules/common/geosite.go
+@@ -16,6 +16,7 @@ type GEOSITE struct {
+ 	country    string
+ 	adapter    string
+ 	recodeSize int
++	matcher    geoSiteMatcherCache
+ }
+ 
+ func (gs *GEOSITE) RuleType() C.RuleType {
+@@ -47,7 +48,7 @@ func (gs *GEOSITE) Payload() string {
+ }
+ 
+ func (gs *GEOSITE) GetDomainMatcher() (router.DomainMatcher, error) {
+-	matcher, err := geodata.LoadGeoSiteMatcher(gs.country)
++	matcher, err := gs.matcher.getDomainMatcher(gs.country)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("load GeoSite data error, %w", err)
+ 	}
+diff --git a/rules/common/geosite_cache.go b/rules/common/geosite_cache.go
+new file mode 100644
+index 0000000..077786c
+--- /dev/null
++++ b/rules/common/geosite_cache.go
+@@ -0,0 +1,31 @@
++package common
++
++import (
++	"sync/atomic"
++
++	"github.com/metacubex/mihomo/component/geodata"
++	"github.com/metacubex/mihomo/component/geodata/router"
++)
++
++// Retain the matcher, not its cache generation: a live rule must not keep
++// retired raw categories and unrelated matchers alive after a reload.
++type geoSiteMatcherRef struct {
++	generation uint64
++	matcher    router.DomainMatcher
++}
++
++type geoSiteMatcherCache struct {
++	ref atomic.Pointer[geoSiteMatcherRef]
++}
++
++func (c *geoSiteMatcherCache) getDomainMatcher(country string) (router.DomainMatcher, error) {
++	if ref := c.ref.Load(); ref != nil && ref.generation == geodata.GeoSiteCacheGeneration() {
++		return ref.matcher, nil
++	}
++	matcher, generation, err := geodata.LoadGeoSiteMatcherWithGeneration(country)
++	if err != nil {
++		return nil, err
++	}
++	c.ref.Store(&geoSiteMatcherRef{generation: generation, matcher: matcher})
++	return matcher, nil
++}

@@ -1,0 +1,284 @@
+Drop the raw GeoSite cache and limit concurrent geodata loads.
+
+Remove persistent raw GeoSite category domain caching from geoSiteCache on top
+of generation matcher caching, and cap concurrent cold GeoIP/GeoSite parses at
+two without forcing synchronous runtime.GC() pauses or changing geodata loaders.
+
+Adapted from https://github.com/legiz-ru/Prizrak-Core/commit/1f9b2c2bfca4cf867967f8266cf609fe7c3d236d.
+Added downstream tests in component/geodata/geodata_memory_test.go.
+
+diff --git a/component/geodata/geodata_memory_test.go b/component/geodata/geodata_memory_test.go
+new file mode 100644
+index 0000000..532f9c2
+--- /dev/null
++++ b/component/geodata/geodata_memory_test.go
+@@ -0,0 +1,163 @@
++package geodata_test
++
++import (
++	"fmt"
++	"path/filepath"
++	"runtime"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/component/geodata"
++	"github.com/metacubex/mihomo/component/geodata/router"
++	C "github.com/metacubex/mihomo/constant"
++	"github.com/metacubex/mihomo/log"
++	RC "github.com/metacubex/mihomo/rules/common"
++)
++
++type blockingSiteLoader struct {
++	geodata.LoaderImplementation
++	onLoad func(string) ([]*router.Domain, error)
++}
++
++func (l *blockingSiteLoader) LoadSiteByPath(_ string, list string) ([]*router.Domain, error) {
++	return l.onLoad(list)
++}
++
++func TestGeoSiteDoesNotRetainCurrentRawDomains(t *testing.T) {
++	dir := t.TempDir()
++	path := filepath.Join(dir, C.GeositeName)
++	geositeWrite(t, path, "live", 1, 20)
++
++	home, loader, matcher, level := C.Path.HomeDir(), geodata.LoaderName(), geodata.SiteMatcherName(), log.Level()
++	collected := make(chan struct{}, 1)
++	geodata.RegisterGeoDataLoaderImplementationCreator("geosite-no-raw-retain", func() geodata.LoaderImplementation {
++		inner, err := geodata.GetGeoDataLoader("memconservative")
++		if err != nil {
++			panic(err)
++		}
++		return &observedGeoSiteLoader{
++			Loader: inner,
++			observe: func(_ string, domains []*router.Domain) {
++				if len(domains) > 0 {
++					runtime.SetFinalizer(domains[0], func(*router.Domain) {
++						select {
++						case collected <- struct{}{}:
++						default:
++						}
++					})
++				}
++			},
++		}
++	})
++	C.SetHomeDir(dir)
++	geodata.SetLoader("geosite-no-raw-retain")
++	geodata.SetSiteMatcher("succinct")
++	log.SetLevel(log.ERROR)
++	geodata.ClearGeoSiteCache()
++	t.Cleanup(func() {
++		geodata.ClearGeoSiteCache()
++		C.SetHomeDir(home)
++		geodata.SetLoader(loader)
++		geodata.SetSiteMatcher(matcher)
++		log.SetLevel(level)
++	})
++
++	rule, err := RC.NewGEOSITE("matrix0", "DIRECT")
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	// Verify the raw domain slice is reclaimed in the CURRENT generation without ClearGeoSiteCache().
++	deadline := time.Now().Add(3 * time.Second)
++	for time.Now().Before(deadline) {
++		runtime.GC()
++		select {
++		case <-collected:
++			if !rule.MatchDomain("x.live0.matrix0.invalid") {
++				t.Fatal("rule stopped matching after raw domains were freed")
++			}
++			runtime.KeepAlive(rule)
++			return
++		default:
++			time.Sleep(time.Millisecond)
++		}
++	}
++	runtime.KeepAlive(rule)
++	t.Fatal("current cache generation retained raw router.Domain slice")
++}
++
++func TestGeodataLoadConcurrencyLimit(t *testing.T) {
++	loader, matcher, level := geodata.LoaderName(), geodata.SiteMatcherName(), log.Level()
++	var active, peak atomic.Int32
++	entered := make(chan struct{}, 4)
++	gate := make(chan struct{})
++	var release sync.Once
++	t.Cleanup(func() {
++		release.Do(func() { close(gate) })
++		geodata.ClearGeoSiteCache()
++		geodata.SetLoader(loader)
++		geodata.SetSiteMatcher(matcher)
++		log.SetLevel(level)
++	})
++
++	geodata.RegisterGeoDataLoaderImplementationCreator("geosite-concurrency-cap", func() geodata.LoaderImplementation {
++		return &blockingSiteLoader{
++			onLoad: func(list string) ([]*router.Domain, error) {
++				n := active.Add(1)
++				for {
++					prev := peak.Load()
++					if n <= prev || peak.CompareAndSwap(prev, n) {
++						break
++					}
++				}
++				entered <- struct{}{}
++				<-gate
++				active.Add(-1)
++				return []*router.Domain{{Type: router.Domain_Domain, Value: list + ".invalid"}}, nil
++			},
++		}
++	})
++	geodata.SetLoader("geosite-concurrency-cap")
++	geodata.SetSiteMatcher("succinct")
++	log.SetLevel(log.ERROR)
++	geodata.ClearGeoSiteCache()
++
++	var wg sync.WaitGroup
++	errs := make(chan error, 4)
++	for i := 0; i < 4; i++ {
++		wg.Add(1)
++		go func(idx int) {
++			defer wg.Done()
++			_, err := geodata.LoadGeoSiteMatcher(fmt.Sprintf("cap%d", idx))
++			errs <- err
++		}(i)
++	}
++
++	for i := 0; i < 2; i++ {
++		select {
++		case <-entered:
++		case <-time.After(time.Second):
++			t.Fatal("timed out waiting for initial concurrent loads")
++		}
++	}
++	time.Sleep(20 * time.Millisecond)
++	if got := peak.Load(); got != 2 {
++		release.Do(func() { close(gate) })
++		wg.Wait()
++		t.Fatalf("peak concurrent geodata parses = %d, want 2", got)
++	}
++
++	release.Do(func() { close(gate) })
++	wg.Wait()
++	close(errs)
++	for err := range errs {
++		if err != nil {
++			t.Fatalf("unexpected load error: %v", err)
++		}
++	}
++	if got := peak.Load(); got != 2 {
++		t.Fatalf("peak concurrent geodata parses after completion = %d, want 2", got)
++	}
++}
+diff --git a/component/geodata/utils.go b/component/geodata/utils.go
+index d95b81e..6f2d77c 100644
+--- a/component/geodata/utils.go
++++ b/component/geodata/utils.go
+@@ -12,11 +12,15 @@ import (
+ 	"github.com/metacubex/mihomo/log"
+ )
+ 
++// Limits concurrent cold geodata parses so startup rule loading cannot multiply peak RSS.
++const geodataLoadConcurrency = 2
++
+ var (
+ 	geoSettingsMu  sync.Mutex
+ 	geoMode        bool
+ 	geoLoaderName  = "memconservative"
+ 	geoSiteMatcher = "succinct"
++	geoLoadSem     = make(chan struct{}, geodataLoadConcurrency)
+ )
+ 
+ //  geoLoaderName = "standard"
+@@ -79,14 +83,13 @@ func Verify(name string) error {
+ type geoSiteCache struct {
+ 	generation   uint64
+ 	mu           sync.Mutex
+-	domains      map[string][]*router.Domain
+ 	matchers     map[string]router.DomainMatcher
+ 	rawGroup     singleflight.Group[[]*router.Domain]
+ 	matcherGroup singleflight.Group[router.DomainMatcher]
+ }
+ 
+ func newGeoSiteCache(generation uint64) *geoSiteCache {
+-	return &geoSiteCache{generation: generation, domains: make(map[string][]*router.Domain), matchers: make(map[string]router.DomainMatcher)}
++	return &geoSiteCache{generation: generation, matchers: make(map[string]router.DomainMatcher)}
+ }
+ 
+ var geoSiteState atomic.Pointer[geoSiteCache]
+@@ -101,30 +104,12 @@ func GeoSiteCacheGeneration() uint64 {
+ }
+ 
+ func (s *geoSiteCache) loadDomains(listName string) ([]*router.Domain, error) {
+-	s.mu.Lock()
+-	domains, ok := s.domains[listName]
+-	s.mu.Unlock()
+-	if ok {
+-		return domains, nil
+-	}
+ 	domains, err, _ := s.rawGroup.Do(listName, func() ([]*router.Domain, error) {
+-		s.mu.Lock()
+-		domains, ok := s.domains[listName]
+-		s.mu.Unlock()
+-		if ok {
+-			return domains, nil
+-		}
+ 		loader, err := GetGeoDataLoader(LoaderName())
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		domains, err = loader.LoadGeoSite(listName)
+-		if err == nil {
+-			s.mu.Lock()
+-			s.domains[listName] = domains
+-			s.mu.Unlock()
+-		}
+-		return domains, err
++		return loader.LoadGeoSite(listName)
+ 	})
+ 	return domains, err
+ }
+@@ -177,6 +162,8 @@ func LoadGeoSiteMatcherWithGeneration(countryCode string) (router.DomainMatcher,
+ 			if cached {
+ 				return matcher, nil
+ 			}
++			geoLoadSem <- struct{}{}
++			defer func() { <-geoLoadSem }()
+ 			log.Infoln("Load GeoSite rule: %s", matcherName)
+ 			domains, err := state.loadDomains(listName)
+ 			if err != nil {
+@@ -212,6 +199,7 @@ func LoadGeoSiteMatcherWithGeneration(countryCode string) (router.DomainMatcher,
+ 			} else {
+ 				matcher, err = router.NewSuccinctMatcherGroup(domains)
+ 			}
++			domains = nil
+ 			if err == nil {
+ 				state.mu.Lock()
+ 				state.matchers[matcherName] = matcher
+@@ -247,6 +235,8 @@ func LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
+ 
+ 	matcher, err, shared := loadGeoIPMatcherSF.Do(country, func() (router.IPMatcher, error) {
+ 		log.Infoln("Load GeoIP rule: %s", country)
++		geoLoadSem <- struct{}{}
++		defer func() { <-geoLoadSem }()
+ 		geoLoader, err := GetGeoDataLoader(LoaderName())
+ 		if err != nil {
+ 			return nil, err
+@@ -255,7 +245,10 @@ func LoadGeoIPMatcher(country string) (router.IPMatcher, error) {
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		return router.NewGeoIPMatcher(cidrList)
++		geoLoader = nil
++		matcher, err := router.NewGeoIPMatcher(cidrList)
++		cidrList = nil
++		return matcher, err
+ 	})
+ 	if err != nil {
+ 		if !shared {

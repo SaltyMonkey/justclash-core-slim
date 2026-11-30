@@ -1,0 +1,3079 @@
+Coalesce concurrent HTTP/2 XHTTP transport dials per address.
+
+Add DialTCPUp and CoalesceDials in transport/xhttp so concurrent requests
+on a cold or stalled HTTP/2 transport share one leading dial attempt per
+address, track live handshake progress with backup/hang timeouts, and bound
+underlying TCP/TLS sockets alongside reuse-settings max-connections.
+
+Ported from Medium1992/mihomo-proxy-ros (6e96723) via
+legiz-ru/Prizrak-Core (db6db32d..2c12a686), adapting tests to the
+five-argument upstream NewTransport signature and omitting packet-up
+request-body replay tests.
+
+diff --git a/transport/xhttp/client.go b/transport/xhttp/client.go
+index 51f3163..f204ec0 100644
+--- a/transport/xhttp/client.go
++++ b/transport/xhttp/client.go
+@@ -214,6 +214,7 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
+ 			if err != nil {
+ 				return nil, err
+ 			}
++			raw = DialTCPUp(ctx, raw)
+ 			wrapped, err := wrapTLS(ctx, raw, true)
+ 			if err != nil {
+ 				_ = raw.Close()
+@@ -244,6 +245,9 @@ type Client struct {
+ }
+ 
+ func NewClient(cfg *Config, makeTransport TransportMaker, makeDownloadTransport TransportMaker, hasReality bool) (*Client, error) {
++	// Requests starting concurrently on a cold or blocked H2 transport share one
++	// dial so max-connections bounds underlying sockets as well as transports.
++	makeTransport, makeDownloadTransport = CoalesceDials(makeTransport), CoalesceDials(makeDownloadTransport)
+ 	mode := cfg.EffectiveMode(hasReality)
+ 	switch mode {
+ 	case "stream-one", "stream-up", "packet-up":
+diff --git a/transport/xhttp/client_dial_test.go b/transport/xhttp/client_dial_test.go
+new file mode 100644
+index 0000000..b028df3
+--- /dev/null
++++ b/transport/xhttp/client_dial_test.go
+@@ -0,0 +1,121 @@
++package xhttp
++
++import (
++	"context"
++	"io"
++	"net"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/common/httputils"
++
++	"github.com/metacubex/http"
++	"github.com/stretchr/testify/assert"
++)
++
++// h2CoalescedTransport is the HTTP/2 transport as NewClient uses it, with
++// CoalesceDials on.
++func h2CoalescedTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc) http.RoundTripper {
++	return CoalesceDials(func() http.RoundTripper {
++		return NewTransport(dialRaw, wrapTLS, nil, nil, 0)
++	})()
++}
++
++func h2TestRequests(tr http.RoundTripper, n int, timeout time.Duration) int32 {
++	ctx, cancel := context.WithTimeout(context.Background(), timeout)
++	defer cancel()
++	var wg sync.WaitGroup
++	var ok atomic.Int32
++	for i := 0; i < n; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://localhost/", nil)
++			if err != nil {
++				return
++			}
++			if resp, err := tr.RoundTrip(req); err == nil {
++				_, _ = io.Copy(io.Discard, resp.Body)
++				_ = resp.Body.Close()
++				ok.Add(1)
++			}
++		}()
++	}
++	wg.Wait()
++	return ok.Load()
++}
++
++// While a TLS handshake hangs, for example because a censor drops the flow
++// after the ClientHello, the requests waiting for HTTP/2 share one dial
++// (XTLS/Xray-core#6797) instead of opening a connection each.
++func TestH2ClientSharesOneDialWhileHandshakeHangs(t *testing.T) {
++	var dials atomic.Int32
++	tr := h2CoalescedTransport(func(ctx context.Context) (net.Conn, error) {
++		dials.Add(1)
++		a, b := net.Pipe()
++		go func() { _, _ = io.Copy(io.Discard, b) }()
++		return a, nil
++	}, func(ctx context.Context, c net.Conn, isH2 bool) (net.Conn, error) {
++		<-ctx.Done() // the handshake never completes
++		_ = c.Close()
++		return nil, ctx.Err()
++	})
++	defer closeTestTransport(tr)
++
++	assert.Zero(t, h2TestRequests(tr, 16, 500*time.Millisecond))
++	assert.EqualValues(t, 1, dials.Load(), "16 requests waiting on a hung handshake must open one connection")
++}
++
++// Requests that start together on a fresh transport share one HTTP/2
++// connection; more are dialed only when the server's stream limit is reached.
++// Those dials are coalesced too, but a request that retries while another one
++// has just taken the place of the leader may dial once more, so the stream
++// limit case allows up to twice the four connections it needs: 5 or 6 are
++// common and 7 or 8 come about once in 300 runs, while a dial per request
++// would make 16 (upstream's TestCoalesceDialsStreamLimit allows 10 for 6).
++func TestH2ClientBurstOpensOneConnection(t *testing.T) {
++	for _, tc := range []struct {
++		streams  uint32
++		min, max int32
++	}{{0, 1, 1}, {4, 4, 8}} {
++		ln, err := net.Listen("tcp", "127.0.0.1:0")
++		assert.NoError(t, err)
++		// every request holds its stream until all 16 are in, so the
++		// connections needed do not depend on how fast the machine is
++		var arrived atomic.Int32
++		release := make(chan struct{})
++		srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			if arrived.Add(1) == 16 {
++				close(release)
++			}
++			select {
++			case <-release:
++			case <-time.After(3 * time.Second):
++			}
++			_, _ = w.Write([]byte("ok"))
++		})}
++		srv.Protocols = new(http.Protocols)
++		srv.Protocols.SetUnencryptedHTTP2(true)
++		srv.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: int(tc.streams)}
++		go func() { _ = srv.Serve(ln) }()
++
++		var dials atomic.Int32
++		tr := h2CoalescedTransport(func(ctx context.Context) (net.Conn, error) {
++			dials.Add(1)
++			var d net.Dialer
++			return d.DialContext(ctx, "tcp", ln.Addr().String())
++		}, func(ctx context.Context, c net.Conn, isH2 bool) (net.Conn, error) { return c, nil })
++
++		assert.EqualValues(t, 16, h2TestRequests(tr, 16, 5*time.Second))
++		got := dials.Load()
++		assert.True(t, got >= tc.min && got <= tc.max, "server stream limit %d: %d dials, want %d..%d", tc.streams, got, tc.min, tc.max)
++		closeTestTransport(tr)
++		_ = srv.Close()
++	}
++}
++
++func closeTestTransport(tr http.RoundTripper) {
++	httputils.CloseTransport(tr)
++}
+diff --git a/transport/xhttp/dial_coalesce.go b/transport/xhttp/dial_coalesce.go
+new file mode 100644
+index 0000000..cfd924b
+--- /dev/null
++++ b/transport/xhttp/dial_coalesce.go
+@@ -0,0 +1,675 @@
++package xhttp
++
++import (
++	"context"
++	"errors"
++	"net"
++	"os"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptrace"
++)
++
++// Dial coalescing for the HTTP/2 transport of XHTTP, ported from
++// Medium1992/mihomo-proxy-ros (core_patches/xhttp_dial, 6e96723).
++//
++// Since the client runs on net/http.Transport (MetaCubeX/mihomo bb2f57b0),
++// every request that finds no ready connection starts a dial of its own: for
++// HTTP/1 that is how net/http is meant to work ("late binding"). For h2 it
++// means that a cold pool, or a handshake hung after the ClientHello, costs a
++// TCP connection per session, and max-connections in reuse-settings bounds the
++// number of transports but not the sockets under them. The old
++// http2.Transport coalesced dials itself. So does x/net after golang/go#81646
++// (CL 845005), and the design follows it: the first dial leads, the others
++// wait for it and leave as soon as their request has a connection from the
++// pool. An address gets one attempt at a time, and one connection per
++// transport holds at any handshake speed.
++//
++// Two handshakes to an address are never on the wire at once: while an
++// attempt hangs there is no second ClientHello; a hung attempt is aborted
++// (coalescedTCPTimeout, coalescedAttemptTimeout), and the next one is started
++// by whoever still needs a connection, like a person pressing "reload" on a
++// hung page. A slow but live attempt is not aborted: the handshake bound grows
++// with the time TCP took, and the attempt goes on while the server keeps
++// sending something. A backup dial happens only before TCP is up, as in Chrome
++// and Firefox.
++//
++// Unlike x/net:
++//   - a dial nobody waits for any more is aborted: on this path net/http would
++//     keep a hung handshake going, and new sessions after a block is lifted
++//     would wait for it instead of dialing again;
++//   - a successful leader keeps its place for another coalescedDialRetry: a
++//     request that comes while net/http is setting up h2 and has not put the
++//     connection in the pool yet would otherwise dial on its own;
++//   - a repeated search for a connection by the same request (the connection
++//     did not take it) does not wait behind a successful leader but dials at
++//     once;
++//   - a leader aborted by its deadline does not hand its error to the
++//     followers: the first of them dials itself, the others queue behind it,
++//     while their sessions still have time. A refusal (a reset, a closed port,
++//     a TLS error) goes to everyone, as in x/net: on a refusing path that is
++//     one dial rather than a dial per follower;
++//   - if the leader's TCP is not up within coalescedBackupAfter, one backup
++//     dial starts.
++//
++// This replaces the MaxConnsPerHost 1 that Prizrak-Core set on the h2
++// transport before. That also let one dial go at a time, but every request
++// waited behind a dial with no deadline, so a handshake hung after the
++// ClientHello held new sessions until it failed by itself.
++
++// coalescedDialRetry is how long a follower waits for a connection after the
++// leader has dialed and its RoundTrip has returned, and how long a successful
++// leader keeps its place. A follower usually leaves earlier, on the GotConn of
++// its request; the bound matters only when the leader's connection turned out
++// unusable after the dial, and then the follower dials by itself. A
++// connection that reached MAX_CONCURRENT_STREAMS is a different case: net/http
++// repeats getConn for it, and that is a new dial. x/net uses 50 ms; on a weak
++// router the way from handing out the connection to GotConn can take longer,
++// and the follower would dial for nothing, while an extra 200 ms in the rare
++// bad case costs nothing.
++const coalescedDialRetry = 250 * time.Millisecond
++
++// coalescedAttemptTimeout is how long the leader's attempt waits for the
++// server to answer after TCP is up before the next attempt replaces it.
++// net/http dials in a context detached from the request's cancellation, and
++// the handshake on this path has no deadline: one hung after the ClientHello
++// would hold every follower until the TCP timeout. The bound is both how long
++// a transport stands idle on one hung handshake (a block, a frozen flow, a WAN
++// change in the middle of a handshake) and how often a ClientHello goes out
++// under a block: one per bound per transport. It is half a session's dial
++// bound in the tunnel (C.DefaultTCPTimeout, 5 s), so that a burst that started
++// a hung attempt has time to connect over the next one. An attempt is
++// replaced rather than joined by a parallel one, and a slow live link would be
++// cut at the same spot every time, so the bound counts from TCP being up (DNS,
++// dialer-proxy and TCP itself are not in it), is at least three times this
++// attempt's time to TCP, and is extended by as much again while bytes keep
++// coming from the server: a block after the ClientHello is silence, while a
++// slow link sends a ServerHello. All of it stays within coalescedDialTimeout.
++// With TCP Fast Open dialRaw returns before the server answers: the time to
++// TCP comes out near zero, the bound is exactly coalescedAttemptTimeout from
++// the start, there is no backup dial, and a lost SYN is covered by the
++// extension on bytes or by the next attempt.
++var coalescedAttemptTimeout = 2 * time.Second
++
++// coalescedTCPTimeout is how long an attempt waits for TCP to be up. DNS and
++// the dialer-proxy chain count here, and a lost SYN is covered by the backup
++// dial, so the bound is longer than coalescedAttemptTimeout.
++var coalescedTCPTimeout = 3 * time.Second
++
++// coalescedDialTimeout bounds a whole attempt, and is the same as a session's:
++// nobody is left to wait for it any longer. It also bounds the dial of a
++// request that bypassed the coalescing.
++var coalescedDialTimeout = 5 * time.Second
++
++// coalescedBackupAfter is when to start a backup dial if the leader's TCP is
++// not up yet: the kernel resends a lost SYN only after a second. As in Chrome
++// (a backup connect job after kMaxConnectRetryIntervalMs = 250, only while TCP
++// is not established) and Firefox (network.http.connection-retry-timeout =
++// 250, cancelled once TCP is established). Once TCP is up and the handshake is
++// going, a browser sends no second ClientHello to the same server, and no
++// backup starts here either.
++var coalescedBackupAfter = 250 * time.Millisecond
++
++var errCoalescedDialAbandoned = errors.New("xhttp: coalesced dial abandoned")
++
++type dialAttemptKey struct{}
++
++// dialLeg is one of an attempt's dials (the leader or the backup), as
++// DialTCPUp sees it through the context.
++type dialLeg struct {
++	a    *dialAttempt
++	lost atomic.Bool // TCP came up second: this dial gave way to the other
++}
++
++// dialAttempt is the course of one leader attempt: its backup dial and bounds.
++type dialAttempt struct {
++	start  time.Time
++	tcpUp  chan struct{} // closed when the attempt's TCP (of either dial) is up
++	upOnce sync.Once
++	upAt   atomic.Int64 // when, in UnixNano
++	read   atomic.Int64 // how many bytes the server has sent
++	ended  atomic.Bool  // the attempt is over: no more need to count
++}
++
++// markUp marks TCP as up. first: this dial reached TCP first of the two (the
++// leader and the backup).
++func (a *dialAttempt) markUp() (first bool) {
++	a.upOnce.Do(func() {
++		a.upAt.Store(time.Now().UnixNano())
++		close(a.tcpUp)
++		first = true
++	})
++	return first
++}
++
++// errCoalescedSecondTCP: this dial of the attempt reached TCP second. The
++// other one has started the handshake already, and there will be no second
++// ClientHello to the server.
++var errCoalescedSecondTCP = errors.New("xhttp: the other dial of the attempt reached TCP first")
++
++// secondConn is the connection of a dial that reached TCP second: it is closed
++// already, and wrapTLS fails on its very first write, having sent nothing.
++type secondConn struct{ net.Conn }
++
++func (secondConn) Read([]byte) (int, error)  { return 0, errCoalescedSecondTCP }
++func (secondConn) Write([]byte) (int, error) { return 0, errCoalescedSecondTCP }
++
++// DialTCPUp marks that TCP of the dial with context ctx is up and the
++// handshake comes next, and returns a connection that counts the bytes the
++// server sends. The DialTLSContext of the h2 transport (NewTransport) calls it
++// between dialRaw and wrapTLS: from then on no backup dial starts, and the
++// attempt is not aborted while the server keeps sending something. If another
++// dial of the attempt has brought TCP up already (both the leader and the
++// backup got there), this one is closed before starting a handshake: one
++// handshake goes to the server. Outside the coalescing the connection is
++// returned unchanged.
++func DialTCPUp(ctx context.Context, conn net.Conn) net.Conn {
++	leg, ok := ctx.Value(dialAttemptKey{}).(*dialLeg)
++	if !ok {
++		return conn
++	}
++	if !leg.a.markUp() {
++		// Without TLS wrapTLS writes nothing, and the dial returns with no
++		// error: the mark, not a write error, keeps dialWithBackup from
++		// taking it.
++		leg.lost.Store(true)
++		_ = conn.Close()
++		return secondConn{conn}
++	}
++	return &countingConn{Conn: conn, a: leg.a}
++}
++
++// countingConn counts the bytes read from the connection while the attempt
++// goes on. An XHTTP connection lives for hours, so after the handshake a read
++// costs one flag check. The real socket under it is reachable through
++// Upstream(): that is how mihomo's wrappers and xhttp_flow's TCP_INFO find it.
++type countingConn struct {
++	net.Conn
++	a *dialAttempt
++}
++
++func (c *countingConn) Read(b []byte) (int, error) {
++	n, err := c.Conn.Read(b)
++	if n > 0 && !c.a.ended.Load() {
++		c.a.read.Add(int64(n))
++	}
++	return n, err
++}
++
++func (c *countingConn) Upstream() any { return c.Conn }
++
++type dialRoundTripKey struct{}
++
++// dialRoundTrip is the state of one RoundTrip as DialTLSContext sees it:
++// net/http detaches the dial's context from the request's cancellation but
++// keeps its values.
++type dialRoundTrip struct {
++	mu       sync.Mutex
++	done     bool
++	getConns int           // how many times net/http looked for a connection for this RoundTrip
++	donec    chan struct{} // closed when the RoundTrip has returned
++	gotConnc chan struct{} // closed when the latest search for a connection has ended
++}
++
++// getConn is called by the GetConn hook at the start of every search for a
++// connection (net/http searches again when an h2 connection does not take
++// the request). The searches of one request come one after another, and a new
++// one means the previous one has got a connection: its dial, if it still
++// waits for a leader, is not needed any more.
++//
++// The search is marked here rather than in the dial: net/http starts a dial
++// on a goroutine of its own, and the dial of an earlier search may start
++// later than the dial of a newer one.
++func (s *dialRoundTrip) getConn() {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.gotConnc != nil {
++		close(s.gotConnc)
++	}
++	s.gotConnc = make(chan struct{})
++	s.getConns++
++}
++
++// startDial is called at the start of every dial of this RoundTrip. done:
++// there is nobody to dial for, as the RoundTrip has returned or the latest
++// search has got a connection already and the dial came late. retried: the
++// request has had a connection already, and it did not take the request.
++func (s *dialRoundTrip) startDial() (gotConnc chan struct{}, retried bool, done bool) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.done || s.gotConnc == nil {
++		return nil, false, true
++	}
++	return s.gotConnc, s.getConns > 1, false
++}
++
++func (s *dialRoundTrip) gotConn() {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.gotConnc != nil {
++		close(s.gotConnc)
++		s.gotConnc = nil
++	}
++}
++
++func (s *dialRoundTrip) finish() {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	s.done = true
++	close(s.donec)
++}
++
++// leaderDial is the dial that actually goes out.
++type leaderDial struct {
++	dialc   chan struct{} // closed when the dial has returned; err is set by then
++	err     error
++	rtDonec chan struct{} // donec of the RoundTrip the dial was started for
++	guard   *guardedDial
++	// Under coalescingTransport.mu.
++	refs int // the RoundTrips waiting for this dial
++}
++
++type coalescingTransport struct {
++	*http.Transport
++	mu      sync.Mutex
++	leaders map[string]*leaderDial // by address, as net/http keys its pool
++}
++
++// CoalesceDials wraps a transport maker so that the dials of its HTTP/2
++// transports are coalesced. Other transports pass as they are: HTTP/1.1 is
++// meant to have a connection per request, and http3.Transport coalesces its
++// dials itself.
++func CoalesceDials(mk TransportMaker) TransportMaker {
++	if mk == nil {
++		return nil
++	}
++	return func() http.RoundTripper {
++		rt := mk()
++		t, ok := rt.(*http.Transport)
++		if !ok || t.DialTLSContext == nil || t.Protocols == nil || !t.Protocols.UnencryptedHTTP2() {
++			return rt
++		}
++		c := &coalescingTransport{Transport: t}
++		dial := t.DialTLSContext
++		t.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
++			return c.dial(ctx, dial, network, addr)
++		}
++		return c
++	}
++}
++
++func (c *coalescingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
++	rt := &dialRoundTrip{donec: make(chan struct{})}
++	defer rt.finish()
++	ctx := context.WithValue(req.Context(), dialRoundTripKey{}, rt)
++	// WithClientTrace adds hooks to the trace already there rather than
++	// replacing it: the XHTTP client's own GotConn is still called.
++	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
++		GetConn: func(string) { rt.getConn() },
++		GotConn: func(httptrace.GotConnInfo) { rt.gotConn() },
++	})
++	return c.Transport.RoundTrip(req.WithContext(ctx))
++}
++
++func (c *coalescingTransport) dial(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), network, addr string) (net.Conn, error) {
++	rt, _ := ctx.Value(dialRoundTripKey{}).(*dialRoundTrip)
++	if rt == nil {
++		// The request did not come through the wrapper's RoundTrip:
++		// there is nothing to coalesce with.
++		return boundedDial(ctx, dial, network, addr)
++	}
++	gotConnc, retried, done := rt.startDial()
++	if done {
++		return nil, errCoalescedDialAbandoned
++	}
++	for {
++		c.mu.Lock()
++		l := c.leaders[addr]
++		if l != nil && retried && l.succeeded() {
++			// This request has had the leader's connection already and
++			// the connection did not take it (MAX_CONCURRENT_STREAMS):
++			// waiting for it again is pointless, a new one is needed.
++			delete(c.leaders, addr)
++			l = nil
++		}
++		if l == nil {
++			g, gctx := newGuardedDial(ctx)
++			l = &leaderDial{dialc: make(chan struct{}), rtDonec: rt.donec, guard: g, refs: 1}
++			if c.leaders == nil {
++				c.leaders = make(map[string]*leaderDial)
++			}
++			c.leaders[addr] = l
++			c.mu.Unlock()
++			conn, err := c.lead(gctx, l, rt, dial, network, addr)
++			if !errors.Is(err, os.ErrDeadlineExceeded) || !stillWaiting(ctx, rt, gotConnc) {
++				return conn, err
++			}
++			// Our attempt hung and was aborted by its deadline, and the
++			// session still waits: start the next one, unless one of the
++			// followers has started it already.
++			continue
++		}
++		l.refs++
++		c.mu.Unlock()
++		conn, err, again := c.follow(ctx, l, rt, gotConnc, addr)
++		if !again {
++			return conn, err
++		}
++		// The successful leader's connection did not come to us, or the
++		// leader was aborted by its deadline: on the next round we lead,
++		// unless another follower has taken the place already, and then we
++		// queue behind it.
++		c.unlead(l, addr)
++	}
++}
++
++// stillWaiting reports whether this search still needs a connection: the
++// RoundTrip has not returned, the search has not got a connection, and the
++// dial's context is alive.
++func stillWaiting(ctx context.Context, rt *dialRoundTrip, gotConnc chan struct{}) bool {
++	select {
++	case <-rt.donec:
++		return false
++	case <-gotConnc:
++		return false
++	case <-ctx.Done():
++		return false
++	default:
++		return true
++	}
++}
++
++// follow waits for the leader l. again: the leader has dialed and our request
++// never got the connection, or the leader was aborted by its deadline; it is
++// time to dial ourselves.
++func (c *coalescingTransport) follow(ctx context.Context, l *leaderDial, rt *dialRoundTrip, gotConnc chan struct{}, addr string) (conn net.Conn, err error, again bool) {
++	defer c.release(l, addr)
++	dialc, rtDonec := l.dialc, l.rtDonec
++	var retry <-chan time.Time
++	for {
++		if dialc == nil && rtDonec == nil && retry == nil {
++			// The leader has dialed and its RoundTrip has returned, and
++			// our request has no connection. Either one is about to come,
++			// or something is wrong with the leader's connection; wait a
++			// little and dial ourselves.
++			retry = time.After(coalescedDialRetry)
++		}
++		select {
++		case <-dialc:
++			if l.err != nil {
++				if errors.Is(l.err, os.ErrDeadlineExceeded) || errors.Is(l.err, errCoalescedDialAbandoned) {
++					// The attempt hung and was aborted by its deadline, or
++					// it was aborted because those waiting for it left and
++					// we came while it was closing. Our session still
++					// waits: we start the next one ourselves, like "reload"
++					// on a hung page.
++					return nil, nil, true
++				}
++				return nil, l.err, false
++			}
++			dialc = nil
++		case <-rtDonec:
++			rtDonec = nil
++		case <-retry:
++			return nil, nil, true
++		case <-rt.donec:
++			return nil, errCoalescedDialAbandoned, false
++		case <-gotConnc:
++			// The request has a connection, it needs this dial no more.
++			return nil, errCoalescedDialAbandoned, false
++		case <-ctx.Done():
++			return nil, ctx.Err(), false
++		}
++	}
++}
++
++func (c *coalescingTransport) lead(ctx context.Context, l *leaderDial, rt *dialRoundTrip, dial func(context.Context, string, string) (net.Conn, error), network, addr string) (net.Conn, error) {
++	// The leader stops waiting for its dial when its RoundTrip returns.
++	stop := make(chan struct{})
++	go func() {
++		select {
++		case <-rt.donec:
++			c.release(l, addr)
++		case <-stop:
++		}
++	}()
++	a := &dialAttempt{start: time.Now(), tcpUp: make(chan struct{})}
++	watched := make(chan struct{})
++	go watchAttempt(l.guard, a, coalescedTCPTimeout, coalescedAttemptTimeout, watched)
++	conn, err := l.guard.run(ctx, coalescedDialTimeout, func(ctx context.Context, network, addr string) (net.Conn, error) {
++		return dialWithBackup(ctx, a, dial, network, addr)
++	}, network, addr)
++	a.ended.Store(true)
++	close(watched)
++	close(stop)
++
++	if err != nil {
++		// Take the leader down first, then wake the followers: the next
++		// request must find the place empty and dial again.
++		c.unlead(l, addr)
++		l.err = err
++		close(l.dialc)
++		return conn, err
++	}
++	close(l.dialc)
++	// A successful leader keeps its place for another coalescedDialRetry:
++	// net/http puts the connection in the pool only after the dial has
++	// returned and h2 is set up, and gives no signal for it (the leader's
++	// GotConn may come earlier). A request arriving in that window finds no
++	// pooled connection yet; with the leader gone it would dial by itself,
++	// while this way it waits for the leader's connection and gets it from
++	// the pool.
++	time.AfterFunc(coalescedDialRetry, func() { c.unlead(l, addr) })
++	return conn, nil
++}
++
++// watchAttempt aborts the attempt a once it has hung: TCP is not up within
++// tcpTimeout (coalescedTCPTimeout), or the server stays silent for longer than
++// the handshake bound (coalescedAttemptTimeout, given as attemptTimeout). The
++// coalescedDialTimeout bound is set by the guard itself. The bounds are passed
++// in when the attempt starts rather than read on the goroutine, as is the
++// guard's.
++func watchAttempt(g *guardedDial, a *dialAttempt, tcpTimeout, attemptTimeout time.Duration, done <-chan struct{}) {
++	wait := func(d time.Duration) bool {
++		t := time.NewTimer(d)
++		defer t.Stop()
++		select {
++		case <-t.C:
++			return true
++		case <-done:
++			return false
++		}
++	}
++	tcp := time.NewTimer(tcpTimeout)
++	select {
++	case <-a.tcpUp:
++		tcp.Stop()
++	case <-tcp.C:
++		g.abort(os.ErrDeadlineExceeded)
++		return
++	case <-done:
++		tcp.Stop()
++		return
++	}
++	bound := attemptTimeout
++	if d := 3 * time.Duration(a.upAt.Load()-a.start.UnixNano()); d > bound {
++		bound = d
++	}
++	var read int64
++	for wait(bound) {
++		n := a.read.Load()
++		if n == read {
++			// Not a byte from the server over the whole bound: the
++			// handshake has hung.
++			g.abort(os.ErrDeadlineExceeded)
++			return
++		}
++		read = n
++	}
++}
++
++// dialWithBackup dials, and if TCP is not up within coalescedBackupAfter,
++// starts one backup dial. The first to succeed wins; the other is aborted, and
++// its connection, if it made one, is closed. The winner's context is not
++// cancelled: connection wrappers may tie their lifetime to it.
++func dialWithBackup(ctx context.Context, a *dialAttempt, dial func(context.Context, string, string) (net.Conn, error), network, addr string) (net.Conn, error) {
++	type result struct {
++		conn net.Conn
++		err  error
++		idx  int
++	}
++	results := make(chan result, 2)
++	var cancels [2]context.CancelFunc
++	var legs [2]dialLeg
++	start := func(idx int) {
++		legs[idx].a = a
++		actx, cancel := context.WithCancel(context.WithValue(ctx, dialAttemptKey{}, &legs[idx]))
++		cancels[idx] = cancel
++		go func() {
++			conn, err := dial(actx, network, addr)
++			results <- result{conn, err, idx}
++		}()
++	}
++	start(0)
++	backup := time.NewTimer(coalescedBackupAfter)
++	defer backup.Stop()
++	backupC := backup.C
++	running := 1
++	var firstErr error
++	for running > 0 {
++		select {
++		case <-backupC:
++			backupC = nil
++			select {
++			case <-a.tcpUp:
++			default:
++				running++
++				start(1)
++			}
++		case r := <-results:
++			running--
++			if r.err == nil && legs[r.idx].lost.Load() {
++				// The dial that gave TCP way returned "successfully"
++				// (XHTTP without TLS): its connection is closed and of no
++				// use to anyone.
++				if r.conn != nil {
++					_ = r.conn.Close()
++				}
++				r.conn, r.err = nil, errCoalescedSecondTCP
++			}
++			if r.err == nil {
++				if running > 0 {
++					// The loser is aborted; its connection, if it does
++					// connect after all, is of no use to anyone.
++					cancels[1-r.idx]()
++					go func() {
++						if l := <-results; l.conn != nil {
++							_ = l.conn.Close()
++						}
++					}()
++				}
++				return r.conn, nil
++			}
++			cancels[r.idx]()
++			// The error of a dial that gave TCP way to the other says
++			// nothing about the path: the attempt reports the error of the
++			// one that went further.
++			if firstErr == nil || errors.Is(firstErr, errCoalescedSecondTCP) {
++				firstErr = r.err
++			}
++		}
++	}
++	return nil, firstErr
++}
++
++// succeeded reports whether the leader's dial has ended successfully.
++func (l *leaderDial) succeeded() bool {
++	select {
++	case <-l.dialc:
++		return l.err == nil
++	default:
++		return false
++	}
++}
++
++// unlead frees the leader's place if l still holds it.
++func (c *coalescingTransport) unlead(l *leaderDial, addr string) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if c.leaders[addr] == l {
++		delete(c.leaders, addr)
++	}
++}
++
++// release takes one waiting RoundTrip off l. When the last one has left and
++// the dial is still going, it is aborted: net/http keeps a dial for future
++// requests, but a hung handshake only stands in their way. The leader's place
++// is freed when the abort has finished rather than at once: otherwise the next
++// request would start a handshake while the previous one is still closing. A
++// request that comes at that moment queues behind the aborted dial and dials
++// right after it.
++func (c *coalescingTransport) release(l *leaderDial, addr string) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if l.refs--; l.refs > 0 {
++		return
++	}
++	l.guard.abort(errCoalescedDialAbandoned)
++}
++
++// guardedDial is a dial that can be aborted by its deadline or because nobody
++// needs it any more. Its context is cancelled only while the dial is going:
++// after a successful dial it stays alive, as the context net/http passes here
++// does, in case connection wrappers tie their lifetime to it.
++type guardedDial struct {
++	mu     sync.Mutex
++	cancel context.CancelFunc
++	done   bool
++	reason error
++}
++
++func newGuardedDial(ctx context.Context) (*guardedDial, context.Context) {
++	ctx, cancel := context.WithCancel(ctx)
++	return &guardedDial{cancel: cancel}, ctx
++}
++
++func (g *guardedDial) abort(reason error) {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	if g.done || g.reason != nil {
++		return
++	}
++	g.reason = reason
++	g.cancel()
++}
++
++func (g *guardedDial) run(ctx context.Context, timeout time.Duration, dial func(context.Context, string, string) (net.Conn, error), network, addr string) (net.Conn, error) {
++	timer := time.AfterFunc(timeout, func() { g.abort(os.ErrDeadlineExceeded) })
++	conn, err := dial(ctx, network, addr)
++	timer.Stop()
++	g.mu.Lock()
++	g.done = true
++	reason := g.reason
++	g.mu.Unlock()
++	if reason == nil {
++		return conn, err
++	}
++	// The dial was aborted. Even if it managed to return a connection, its
++	// context is cancelled already and the connection cannot be relied on.
++	// The error is the reason for the abort, not whatever the dial answered
++	// the cancellation with: by it the followers tell a hung attempt from a
++	// refusal.
++	if conn != nil {
++		_ = conn.Close()
++	}
++	return nil, reason
++}
++
++// boundedDial bounds a dial by coalescedDialTimeout.
++func boundedDial(ctx context.Context, dial func(context.Context, string, string) (net.Conn, error), network, addr string) (net.Conn, error) {
++	g, ctx := newGuardedDial(ctx)
++	return g.run(ctx, coalescedDialTimeout, dial, network, addr)
++}
+diff --git a/transport/xhttp/dial_coalesce_backup_test.go b/transport/xhttp/dial_coalesce_backup_test.go
+new file mode 100644
+index 0000000..eb064f4
+--- /dev/null
++++ b/transport/xhttp/dial_coalesce_backup_test.go
+@@ -0,0 +1,489 @@
++//go:build go1.24
++
++package xhttp
++
++import (
++	"context"
++	"crypto/tls"
++	"io"
++	"net"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/http"
++)
++
++// dialFactory is a maker of one XHTTP client's coalesced h2 transports.
++// target and delay decide for every dial by its number (from 1) where it goes
++// and how long it waits before TCP: this is how a lost SYN and a block are
++// played. tlsDelay, if not nil, is how long the handshake with that number
++// (from 1) waits after TCP is up: this is how a slow ClientHello is played.
++func dialFactory(t *testing.T, d *dialCounter, target func(n int64) string, delay func(n int64) time.Duration, tlsDelay func(n int64) time.Duration) TransportMaker {
++	t.Helper()
++	var handshakes atomic.Int64
++	mk := CoalesceDials(func() http.RoundTripper {
++		return NewTransport(func(ctx context.Context) (net.Conn, error) {
++			n := d.dials.Add(1)
++			if wait := delay(n); wait > 0 {
++				select {
++				case <-time.After(wait):
++				case <-ctx.Done():
++					return nil, ctx.Err()
++				}
++			}
++			c, err := (&net.Dialer{}).DialContext(ctx, "tcp", target(n))
++			if err != nil {
++				return nil, err
++			}
++			return d.track(c), nil
++		}, func(ctx context.Context, c net.Conn, _ bool) (net.Conn, error) {
++			if n := handshakes.Add(1); tlsDelay != nil {
++				if wait := tlsDelay(n); wait > 0 {
++					select {
++					case <-time.After(wait):
++					case <-ctx.Done():
++						return nil, ctx.Err()
++					}
++				}
++			}
++			tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
++			if err := tc.HandshakeContext(ctx); err != nil {
++				return nil, err
++			}
++			return tc, nil
++		}, nil, nil, 0)
++	})
++	return func() http.RoundTripper {
++		rt := mk()
++		if _, ok := rt.(*coalescingTransport); !ok {
++			t.Fatalf("h2 transport was not wrapped: %T", rt)
++		}
++		t.Cleanup(func() { rt.(*coalescingTransport).CloseIdleConnections() })
++		return rt
++	}
++}
++
++func okServer(t *testing.T) string {
++	return h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
++}
++
++// The client has dialed before; now a cold burst on a fresh transport, and
++// the leader's SYN is lost: its dial is stuck before TCP. After
++// coalescedBackupAfter a backup starts, like Chrome's backup connect job, and
++// the burst goes over it.
++func TestCoalesceDialsBackupOnLostSYN(t *testing.T) {
++	addr := okServer(t)
++	var d dialCounter
++	mk := dialFactory(t, &d, func(int64) string { return addr }, func(n int64) time.Duration {
++		if n == 2 {
++			return 3 * time.Second
++		}
++		return 0
++	}, nil)
++	if err := roundTrip(mk(), context.Background()); err != nil {
++		t.Fatal(err)
++	}
++	failed, took := burst(mk(), 30, 5*time.Second)
++	if failed != 0 {
++		t.Fatalf("%d of 30 requests failed", failed)
++	}
++	if took >= coalescedBackupAfter+500*time.Millisecond {
++		t.Fatalf("burst behind a lost SYN took %v: no backup dial", took)
++	}
++	if got := d.dials.Load(); got != 3 {
++		t.Fatalf("%d dials, want warm-up, the stuck one and one backup", got)
++	}
++}
++
++// The client's first dial and a single request: the backup waits for neither
++// a history nor a second request. Chrome's backup job does not depend on them
++// either.
++func TestCoalesceDialsBackupForLoneFirstRequest(t *testing.T) {
++	addr := okServer(t)
++	var d dialCounter
++	mk := dialFactory(t, &d, func(int64) string { return addr }, func(n int64) time.Duration {
++		if n == 1 {
++			return 3 * time.Second
++		}
++		return 0
++	}, nil)
++	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++	defer cancel()
++	start := time.Now()
++	if err := roundTrip(mk(), ctx); err != nil {
++		t.Fatal(err)
++	}
++	if took := time.Since(start); took > time.Second {
++		t.Fatalf("lone request behind a lost SYN took %v", took)
++	}
++	if got := d.dials.Load(); got != 2 {
++		t.Fatalf("%d dials, want the stuck one and one backup", got)
++	}
++}
++
++// A working path: the dial fits within coalescedBackupAfter, no backups.
++func TestCoalesceDialsBackupQuietOnHealthyPath(t *testing.T) {
++	addr := okServer(t)
++	var d dialCounter
++	mk := dialFactory(t, &d, func(int64) string { return addr }, func(n int64) time.Duration {
++		if n == 1 {
++			return 0
++		}
++		return 100 * time.Millisecond
++	}, nil)
++	if err := roundTrip(mk(), context.Background()); err != nil {
++		t.Fatal(err)
++	}
++	for i := 0; i < 3; i++ {
++		if failed, _ := burst(mk(), 30, 5*time.Second); failed != 0 {
++			t.Fatalf("burst %d: %d of 30 requests failed", i, failed)
++		}
++	}
++	if got := d.dials.Load(); got != 4 {
++		t.Fatalf("%d dials for warm-up and three cold bursts, want 4", got)
++	}
++}
++
++// The leader's TCP is up at once, and the handshake takes 600 ms. A browser
++// sends no second ClientHello for a slow handshake, and neither do we: no
++// backup and no dials of the followers' own; the burst waits for the leader
++// and goes over one connection.
++func TestCoalesceDialsOneConnOnSlowHandshake(t *testing.T) {
++	addr := okServer(t)
++	var d dialCounter
++	mk := dialFactory(t, &d, func(int64) string { return addr }, func(int64) time.Duration { return 0 }, func(n int64) time.Duration {
++		if n == 2 {
++			return 600 * time.Millisecond
++		}
++		return 0
++	})
++	if err := roundTrip(mk(), context.Background()); err != nil {
++		t.Fatal(err)
++	}
++	failed, took := burst(mk(), 30, 5*time.Second)
++	if failed != 0 {
++		t.Fatalf("%d of 30 requests failed", failed)
++	}
++	if got := d.dials.Load(); got != 2 {
++		t.Fatalf("%d dials, want warm-up and the slow one: no second ClientHello while a handshake runs", got)
++	}
++	if took < 600*time.Millisecond {
++		t.Fatalf("burst took %v, faster than its only handshake", took)
++	}
++}
++
++// The backup dial is refused at once (a reset, a closed port), and the stuck
++// leader connects after 600 ms. The backup's refusal does not fail the burst:
++// the leader connects, and everyone goes over it.
++func TestCoalesceDialsFailedBackupKeepsLeader(t *testing.T) {
++	addr := okServer(t)
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	refused := ln.Addr().String()
++	ln.Close()
++	var d dialCounter
++	mk := dialFactory(t, &d, func(n int64) string {
++		if n <= 2 {
++			return addr
++		}
++		return refused
++	}, func(n int64) time.Duration {
++		if n == 2 {
++			return 600 * time.Millisecond
++		}
++		return 0
++	}, nil)
++	if err := roundTrip(mk(), context.Background()); err != nil {
++		t.Fatal(err)
++	}
++	failed, took := burst(mk(), 30, 5*time.Second)
++	if failed != 0 {
++		t.Fatalf("%d of 30 requests failed with the backup's error", failed)
++	}
++	if took >= time.Second {
++		t.Fatalf("burst took %v: waited past the leader's dial", took)
++	}
++	if got := d.dials.Load(); got != 3 {
++		t.Fatalf("%d dials, want warm-up, the slow leader and the refused backup", got)
++	}
++}
++
++// A block after the ClientHello: TCP comes up, there is no backup, and while
++// an attempt hangs no second one starts: attempts replace each other by
++// coalescedAttemptTimeout, and one socket is in flight.
++func TestCoalesceDialsOneAttemptOnBlackhole(t *testing.T) {
++	addr := okServer(t)
++	hole := blackholeServer(t)
++	var d dialCounter
++	mk := dialFactory(t, &d, func(n int64) string {
++		if n == 1 {
++			return addr
++		}
++		return hole
++	}, func(int64) time.Duration { return 0 }, nil)
++	warm := mk()
++	if err := roundTrip(warm, context.Background()); err != nil {
++		t.Fatal(err)
++	}
++	warm.(*coalescingTransport).CloseIdleConnections()
++	waitFor(t, "the warm-up connection to close", time.Second, func() bool { return d.open.Load() == 0 })
++	failed, _ := burst(mk(), 50, 2500*time.Millisecond)
++	if failed != 50 {
++		t.Fatalf("%d of 50 requests failed, want all", failed)
++	}
++	want := int64(2500*time.Millisecond/coalescedAttemptTimeout) + 1
++	if got := d.dials.Load() - 1; got != want {
++		t.Fatalf("%d dials into the blackhole in 2.5s, want %d: one per attempt bound", got, want)
++	}
++	if got := d.maxOpen.Load(); got > 1 {
++		t.Fatalf("%d sockets open at once, want 1", got)
++	}
++	waitFor(t, "abandoned dials to close", 2*time.Second, func() bool { return d.open.Load() == 0 })
++}
++
++// lagConn is a connection over a link with a delay of rtt: everything the
++// server sends arrives rtt after it was sent. Writes go out at once, so a
++// request-response round costs one rtt, as on a real link.
++type lagConn struct {
++	net.Conn
++	rtt    time.Duration
++	chunks chan lagChunk
++	buf    []byte
++	err    error
++}
++
++type lagChunk struct {
++	data []byte
++	at   time.Time
++	err  error
++}
++
++func newLagConn(c net.Conn, rtt time.Duration) *lagConn {
++	l := &lagConn{Conn: c, rtt: rtt, chunks: make(chan lagChunk, 64)}
++	go func() {
++		for {
++			b := make([]byte, 32<<10)
++			n, err := c.Read(b)
++			l.chunks <- lagChunk{b[:n], time.Now().Add(rtt), err}
++			if err != nil {
++				return
++			}
++		}
++	}()
++	return l
++}
++
++func (l *lagConn) Read(b []byte) (int, error) {
++	for len(l.buf) == 0 {
++		if l.err != nil {
++			return 0, l.err
++		}
++		ch := <-l.chunks
++		time.Sleep(time.Until(ch.at))
++		l.buf, l.err = ch.data, ch.err
++	}
++	n := copy(b, l.buf)
++	l.buf = l.buf[n:]
++	return n, nil
++}
++
++// A slow but live link: TCP comes up in rtt, the handshake takes another rtt,
++// 2.5 and 4 s in all, longer than coalescedAttemptTimeout. An attempt is
++// replaced rather than joined by a parallel one, but such an attempt is not
++// cut: the bound grows with the time TCP took and is extended while the
++// server keeps sending bytes.
++func TestCoalesceDialsSlowAliveHandshake(t *testing.T) {
++	addr := okServer(t)
++	for _, rtt := range []time.Duration{1250 * time.Millisecond, 2 * time.Second} {
++		var d dialCounter
++		mk := CoalesceDials(func() http.RoundTripper {
++			return NewTransport(func(ctx context.Context) (net.Conn, error) {
++				d.dials.Add(1)
++				select {
++				case <-time.After(rtt):
++				case <-ctx.Done():
++					return nil, ctx.Err()
++				}
++				c, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
++				if err != nil {
++					return nil, err
++				}
++				return newLagConn(d.track(c), rtt), nil
++			}, func(ctx context.Context, c net.Conn, _ bool) (net.Conn, error) {
++				tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
++				if err := tc.HandshakeContext(ctx); err != nil {
++					return nil, err
++				}
++				return tc, nil
++			}, nil, nil, 0)
++		})
++		rt := mk()
++		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
++		start := time.Now()
++		err := roundTrip(rt, ctx)
++		cancel()
++		rt.(*coalescingTransport).CloseIdleConnections()
++		if err != nil {
++			t.Fatalf("rtt %v: request over a slow live path failed after %v: %v", rtt, time.Since(start), err)
++		}
++		// The leader and maybe a backup: TCP takes longer than
++		// coalescedBackupAfter.
++		if got := d.dials.Load(); got > 2 {
++			t.Fatalf("rtt %v: %d dials, want no attempt cut on a live path", rtt, got)
++		}
++	}
++}
++
++// helloCounter is a proxy in front of addr that counts the connections that
++// have sent at least one byte, that is, started a handshake, and lets them
++// through to the server after delay: the handshake is not instant.
++func helloCounter(t *testing.T, addr string, delay time.Duration, hellos *atomic.Int64) string {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { ln.Close() })
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			go func() {
++				defer c.Close()
++				first := make([]byte, 1)
++				if _, err := io.ReadFull(c, first); err != nil {
++					return
++				}
++				hellos.Add(1)
++				time.Sleep(delay)
++				u, err := net.Dial("tcp", addr)
++				if err != nil {
++					return
++				}
++				defer u.Close()
++				u.Write(first)
++				go func() { io.Copy(u, c); u.Close() }()
++				io.Copy(c, u)
++			}()
++		}
++	}()
++	return ln.Addr().String()
++}
++
++// TCP takes longer than coalescedBackupAfter (DNS on the first dial, a
++// dialer-proxy, a long RTT), and the backup dial reaches it too. Only the one
++// that got there first goes on: one handshake goes to the server.
++func TestCoalesceDialsOneHandshakeAfterSlowTCP(t *testing.T) {
++	var hellos atomic.Int64
++	addr := helloCounter(t, okServer(t), 300*time.Millisecond, &hellos)
++	var d dialCounter
++	mk := dialFactory(t, &d, func(int64) string { return addr }, func(int64) time.Duration { return 300 * time.Millisecond }, nil)
++	failed, _ := burst(mk(), 30, 5*time.Second)
++	if failed != 0 {
++		t.Fatalf("%d of 30 requests failed", failed)
++	}
++	if got := d.dials.Load(); got != 2 {
++		t.Fatalf("%d dials, want the leader and its backup", got)
++	}
++	if got := hellos.Load(); got != 1 {
++		t.Fatalf("%d handshakes reached the server, want 1", got)
++	}
++}
++
++// XHTTP without TLS: wrapTLS returns the connection as it is, having written
++// nothing, and the dial that gave TCP way to the other returns with no error.
++// It comes first (the leader has not returned yet), but the attempt hands out
++// the leader's connection, not the closed one of the dial that gave way.
++func TestCoalesceDialsBackupLostTCPWithoutTLS(t *testing.T) {
++	var n atomic.Int64
++	var leaderConn net.Conn
++	dial := func(ctx context.Context, _, _ string) (net.Conn, error) {
++		c, peer := net.Pipe()
++		t.Cleanup(func() { c.Close(); peer.Close() })
++		switch n.Add(1) {
++		case 1:
++			// The leader: TCP in 300 ms, before the backup, and it returns
++			// 100 ms after that.
++			time.Sleep(300 * time.Millisecond)
++			w := DialTCPUp(ctx, c)
++			leaderConn = w
++			time.Sleep(100 * time.Millisecond)
++			return w, nil
++		default:
++			// The backup: started after coalescedBackupAfter, reaches TCP
++			// second and returns at once, as without TLS.
++			time.Sleep(100 * time.Millisecond)
++			return DialTCPUp(ctx, c), nil
++		}
++	}
++	a := &dialAttempt{start: time.Now(), tcpUp: make(chan struct{})}
++	conn, err := dialWithBackup(context.Background(), a, dial, "tcp", "x")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, lost := conn.(secondConn); lost {
++		t.Fatal("the attempt returned the closed conn of the dial that lost TCP")
++	}
++	if conn != leaderConn {
++		t.Fatalf("the attempt returned %T, want the leader's conn", conn)
++	}
++	if got := n.Load(); got != 2 {
++		t.Fatalf("%d dials, want the leader and its backup", got)
++	}
++}
++
++// The leader's connection is busy with the leader's own long request (a limit
++// of one stream), and the leader's RoundTrip will not return before the
++// session ends. A request that comes while the successful leader holds its
++// place gets the busy connection from net/http, searches again and dials by
++// itself at once rather than waiting for the leader until its session ends.
++func TestCoalesceDialsFollowerOfLongLeader(t *testing.T) {
++	release := make(chan struct{})
++	addr := h2TestServer(t, 1, func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path == "/long" {
++			w.WriteHeader(http.StatusOK)
++			w.(http.Flusher).Flush()
++			select {
++			case <-release:
++			case <-r.Context().Done():
++			}
++			return
++		}
++		w.Write([]byte("ok"))
++	})
++	var d dialCounter
++	rt := coalescedTestTransport(t, addr, &d, 0)
++
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++	req, err := http.NewRequestWithContext(ctx, "GET", "https://example.com/long", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	resp, err := rt.RoundTrip(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer func() {
++		close(release)
++		resp.Body.Close()
++	}()
++
++	start := time.Now()
++	ctx2, cancel2 := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel2()
++	if err := roundTrip(rt, ctx2); err != nil {
++		t.Fatalf("request behind a busy leader connection failed after %v: %v", time.Since(start), err)
++	}
++	if took := time.Since(start); took > time.Second {
++		t.Fatalf("request behind a busy leader connection took %v", took)
++	}
++	if got := d.dials.Load(); got != 2 {
++		t.Fatalf("%d dials, want the leader and one for the second request", got)
++	}
++}
+diff --git a/transport/xhttp/dial_coalesce_more_test.go b/transport/xhttp/dial_coalesce_more_test.go
+new file mode 100644
+index 0000000..e0e64e0
+--- /dev/null
++++ b/transport/xhttp/dial_coalesce_more_test.go
+@@ -0,0 +1,454 @@
++//go:build go1.24
++
++package xhttp
++
++import (
++	"bytes"
++	"context"
++	"crypto/tls"
++	"fmt"
++	"io"
++	"math/rand"
++	"net"
++	"runtime"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/common/httputils"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptest"
++)
++
++// transportGoroutines counts the goroutines with the HTTP transport or XHTTP
++// on their stack. The rest (the test runner, the runtime) does not count.
++func transportGoroutines() (int, string) {
++	buf := make([]byte, 1<<22)
++	buf = buf[:runtime.Stack(buf, true)]
++	n := 0
++	var leaked strings.Builder
++	for _, g := range strings.Split(string(buf), "\n\n") {
++		if strings.Contains(g, "leakCheck") || strings.Contains(g, "transportGoroutines") ||
++			strings.Contains(g, "(*requestHandler).ServeHTTP.func1") {
++			continue
++		}
++		if strings.Contains(g, "github.com/metacubex/http.") || strings.Contains(g, "mihomo/transport/xhttp.") {
++			n++
++			leaked.WriteString(g)
++			leaked.WriteString("\n\n")
++		}
++	}
++	return n, leaked.String()
++}
++
++// leakCheck goes first in a test: t.Cleanup runs in reverse order, so the
++// check comes after the test's servers and transports are closed.
++func leakCheck(t *testing.T) {
++	t.Helper()
++	base, _ := transportGoroutines()
++	t.Cleanup(func() {
++		deadline := time.Now().Add(5 * time.Second)
++		for {
++			n, stacks := transportGoroutines()
++			if n <= base {
++				return
++			}
++			if time.Now().After(deadline) {
++				t.Fatalf("%d transport goroutines left (baseline %d):\n%s", n, base, stacks)
++			}
++			time.Sleep(20 * time.Millisecond)
++		}
++	})
++}
++
++// closeTransport closes the transport the way the XHTTP client does.
++func closeTransport(t *testing.T, rt http.RoundTripper) {
++	t.Cleanup(func() { httputils.CloseTransport(rt) })
++}
++
++func waitFor(t *testing.T, what string, timeout time.Duration, cond func() bool) {
++	t.Helper()
++	deadline := time.Now().Add(timeout)
++	for !cond() {
++		if time.Now().After(deadline) {
++			t.Fatalf("timed out waiting for %s", what)
++		}
++		time.Sleep(10 * time.Millisecond)
++	}
++}
++
++// An extra dial does not become an extra h2 connection: on a cold pool, after
++// a burst exactly one TCP connection is alive.
++func TestCoalesceDialsLiveConnsColdBurst(t *testing.T) {
++	leakCheck(t)
++	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
++	var d dialCounter
++	rt := coalescedTestTransport(t, addr, &d, 30*time.Millisecond)
++	closeTransport(t, rt)
++
++	if failed, _ := burst(rt, 200, 10*time.Second); failed != 0 {
++		t.Fatalf("%d of 200 requests failed", failed)
++	}
++	time.Sleep(100 * time.Millisecond)
++	if got := d.open.Load(); got != 1 {
++		t.Fatalf("%d live TCP connections after a cold burst, want 1", got)
++	}
++}
++
++// With a stream limit the requests use exactly as many connections as the
++// peak needs (30 requests / 5 streams = 6), not a connection per request.
++// A few more may be open at once: a connection that finished dialing when
++// a slot had already freed up is closed by h2 itself ("Turns out we
++// don't need this c" in addConnIfNeeded), and it is counted before it is
++// closed.
++func TestCoalesceDialsLiveConnsStreamLimit(t *testing.T) {
++	leakCheck(t)
++	var mu sync.Mutex
++	used := map[string]bool{}
++	addr := h2TestServer(t, 5, func(w http.ResponseWriter, r *http.Request) {
++		mu.Lock()
++		used[r.RemoteAddr] = true
++		mu.Unlock()
++		time.Sleep(300 * time.Millisecond)
++		w.Write([]byte("ok"))
++	})
++	var d dialCounter
++	rt := coalescedTestTransport(t, addr, &d, 20*time.Millisecond)
++	closeTransport(t, rt)
++
++	if failed, _ := burst(rt, 30, 10*time.Second); failed != 0 {
++		t.Fatalf("%d of 30 requests failed", failed)
++	}
++	mu.Lock()
++	n := len(used)
++	mu.Unlock()
++	if n > 6 {
++		t.Fatalf("30 requests over 5 streams used %d connections, want at most 6", n)
++	}
++	if got := d.maxOpen.Load(); got > 8 {
++		t.Fatalf("%d TCP connections open at once, want at most 8", got)
++	}
++	t.Logf("connections used %d, dials %d, peak open %d", n, d.dials.Load(), d.maxOpen.Load())
++}
++
++// After a full block no sockets and no dial goroutines are left.
++func TestCoalesceDialsNoLeakBlackhole(t *testing.T) {
++	leakCheck(t)
++	setDialTimeout(t, 300*time.Millisecond)
++	addr := blackholeServer(t)
++	var d dialCounter
++	rt := coalescedTestTransport(t, addr, &d, 0)
++	closeTransport(t, rt)
++
++	for round := 0; round < 3; round++ {
++		if failed, _ := burst(rt, 30, 2*time.Second); failed != 30 {
++			t.Fatalf("round %d: %d of 30 requests failed, want all", round, failed)
++		}
++	}
++	// Attempts go one after another, one per 300 ms bound, while the
++	// sessions wait (2 s per round): seven or eight per round at most, not one
++	// per request.
++	if got := d.dials.Load(); got > 3*8 {
++		t.Fatalf("3 rounds of 30 requests made %d dials, want at most one per attempt bound", got)
++	}
++	if got := d.maxOpen.Load(); got != 1 {
++		t.Fatalf("%d sockets open at once, want 1", got)
++	}
++	waitFor(t, "sockets to close", 2*time.Second, func() bool { return d.open.Load() == 0 })
++}
++
++// All requests have left and the leader hangs: its dial is aborted by itself,
++// without closing the transport and long before the deadline.
++func TestCoalesceDialsAbandonedDialEnds(t *testing.T) {
++	leakCheck(t)
++	// The deadline is well above the wait below, but finite: if the abort is
++	// broken, the dial does not outlive the test for long.
++	setDialTimeout(t, 3*time.Second)
++	addr := blackholeServer(t)
++	var d dialCounter
++	rt := coalescedTestTransport(t, addr, &d, 0)
++	closeTransport(t, rt)
++
++	if failed, _ := burst(rt, 10, 200*time.Millisecond); failed != 10 {
++		t.Fatalf("%d of 10 requests failed, want all", failed)
++	}
++	waitFor(t, "the abandoned dial to end", time.Second, func() bool { return d.open.Load() == 0 })
++	if got := d.dials.Load(); got != 1 {
++		t.Fatalf("%d dials, want 1", got)
++	}
++}
++
++// The block is lifted while an abandoned dial would still hang: a new session
++// dials at once instead of waiting for it.
++func TestCoalesceDialsRecoversAfterAbandonedDial(t *testing.T) {
++	leakCheck(t)
++	setDialTimeout(t, 3*time.Second)
++	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
++	var calls atomic.Int64
++	hungDone := make(chan struct{})
++	rt := CoalesceDials(func() http.RoundTripper {
++		return NewTransport(func(ctx context.Context) (net.Conn, error) {
++			if calls.Add(1) == 1 {
++				// The first dial hangs, like a handshake under a block.
++				<-ctx.Done()
++				close(hungDone)
++				return nil, ctx.Err()
++			}
++			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
++		}, func(ctx context.Context, c net.Conn, _ bool) (net.Conn, error) {
++			tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
++			return tc, tc.HandshakeContext(ctx)
++		}, nil, nil, 0)
++	})()
++	closeTransport(t, rt)
++
++	if failed, _ := burst(rt, 5, 200*time.Millisecond); failed != 5 {
++		t.Fatalf("%d of 5 blocked requests failed, want all", failed)
++	}
++	select {
++	case <-hungDone:
++	case <-time.After(time.Second):
++		t.Fatal("abandoned dial was not canceled")
++	}
++	start := time.Now()
++	if failed, _ := burst(rt, 20, 3*time.Second); failed != 0 {
++		t.Fatalf("%d of 20 requests failed after the block was lifted", failed)
++	}
++	if took := time.Since(start); took > time.Second {
++		t.Fatalf("recovery took %v", took)
++	}
++	if got := calls.Load(); got != 2 {
++		t.Fatalf("%d dials, want 2 (the abandoned one and one fresh)", got)
++	}
++}
++
++// CloseHttp2Connections is reachable through the wrapper and drops live connections.
++func TestCoalesceDialsCloseTransportClosesConns(t *testing.T) {
++	leakCheck(t)
++	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
++	var d dialCounter
++	rt := coalescedTestTransport(t, addr, &d, 0)
++
++	if failed, _ := burst(rt, 20, 5*time.Second); failed != 0 {
++		t.Fatalf("%d of 20 requests failed", failed)
++	}
++	if _, ok := rt.(interface{ CloseHttp2Connections() }); !ok {
++		t.Fatal("wrapper hides CloseHttp2Connections")
++	}
++	httputils.CloseTransport(rt)
++	waitFor(t, "connections to close", 2*time.Second, func() bool { return d.open.Load() == 0 })
++}
++
++// The server dropped every connection: the next burst again coalesces into one dial.
++func TestCoalesceDialsServerDropsConns(t *testing.T) {
++	leakCheck(t)
++	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) }))
++	srv.EnableHTTP2 = true
++	srv.StartTLS()
++	t.Cleanup(srv.Close)
++	var d dialCounter
++	rt := coalescedTestTransport(t, srv.Listener.Addr().String(), &d, 20*time.Millisecond)
++	closeTransport(t, rt)
++
++	for round := 1; round <= 3; round++ {
++		if failed, _ := burst(rt, 50, 5*time.Second); failed != 0 {
++			t.Fatalf("round %d: %d of 50 requests failed", round, failed)
++		}
++		if got := d.dials.Load(); got != int64(round) {
++			t.Fatalf("round %d: %d dials total, want %d", round, got, round)
++		}
++		srv.CloseClientConnections()
++		waitFor(t, "client to notice the drop", 2*time.Second, func() bool { return d.open.Load() == 0 })
++	}
++}
++
++// Leaders are kept per address: requests to different hosts of one transport do
++// not wait for each other, and each host is dialed once.
++func TestCoalesceDialsPerAddress(t *testing.T) {
++	leakCheck(t)
++	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
++	var d dialCounter
++	rt := coalescedTestTransport(t, addr, &d, 30*time.Millisecond)
++	closeTransport(t, rt)
++
++	var wg sync.WaitGroup
++	var fails atomic.Int64
++	for i := 0; i < 40; i++ {
++		host := "a.example"
++		if i%2 == 1 {
++			host = "b.example"
++		}
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			ctx, cancel := context.WithTimeout(context.Background(), roundTripTimeout)
++			defer cancel()
++			req, _ := http.NewRequestWithContext(ctx, "GET", "https://"+host+"/", nil)
++			resp, err := rt.RoundTrip(req)
++			if err != nil {
++				fails.Add(1)
++				return
++			}
++			resp.Body.Close()
++		}()
++	}
++	wg.Wait()
++	if got := fails.Load(); got != 0 {
++		t.Fatalf("%d of 40 requests failed", got)
++	}
++	if got := d.dials.Load(); got != 2 {
++		t.Fatalf("two hosts made %d dials, want 2", got)
++	}
++}
++
++// Chaos: requests with various deadlines and cancellations, a server that now
++// drops connections and now answers slowly. No RoundTrip may outlive its deadline
++// by more than the margin, and no goroutines may be left afterwards.
++func TestCoalesceDialsChurn(t *testing.T) {
++	leakCheck(t)
++	setDialTimeout(t, time.Second)
++	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		time.Sleep(time.Duration(rand.Intn(50)) * time.Millisecond)
++		w.Write([]byte("ok"))
++	}))
++	srv.EnableHTTP2 = true
++	srv.Config.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: 8}
++	srv.StartTLS()
++	t.Cleanup(srv.Close)
++	var d dialCounter
++	rt := coalescedTestTransport(t, srv.Listener.Addr().String(), &d, 10*time.Millisecond)
++	closeTransport(t, rt)
++
++	stop := time.Now().Add(3 * time.Second)
++	var wg sync.WaitGroup
++	var calls, stuck atomic.Int64
++	for w := 0; w < 40; w++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			for time.Now().Before(stop) {
++				timeout := time.Duration(1+rand.Intn(300)) * time.Millisecond
++				ctx, cancel := context.WithTimeout(context.Background(), timeout)
++				start := time.Now()
++				_ = roundTrip(rt, ctx)
++				cancel()
++				calls.Add(1)
++				if time.Since(start) > timeout+time.Second {
++					stuck.Add(1)
++				}
++			}
++		}()
++	}
++	dropper := make(chan struct{})
++	go func() {
++		defer close(dropper)
++		for time.Now().Before(stop) {
++			time.Sleep(time.Duration(100+rand.Intn(300)) * time.Millisecond)
++			srv.CloseClientConnections()
++		}
++	}()
++	wg.Wait()
++	<-dropper
++	if got := stuck.Load(); got != 0 {
++		t.Fatalf("%d of %d round trips outlived their deadline by more than 1s", got, calls.Load())
++	}
++	t.Logf("%d round trips, %d dials", calls.Load(), d.dials.Load())
++}
++
++// The full path of the XHTTP client: NewClient (which puts the coalescing on)
++// against the XHTTP server over TLS h2. With max-connections=1 every session of
++// every mode goes over one TCP connection, and the data arrives intact.
++func TestCoalesceDialsXHTTPClientModes(t *testing.T) {
++	for _, mode := range []string{"stream-one", "stream-up", "packet-up"} {
++		t.Run(mode, func(t *testing.T) {
++			leakCheck(t)
++			handler, err := NewServerHandler(ServerOption{
++				// stream-up padding sleeps 20-80 s between writes and notices a closed
++				// stream only after the sleep: this server goroutine is not part of the
++				// client's leak check.
++				Config: Config{Path: "/xhttp", Mode: mode, ScStreamUpServerSecs: "0"},
++				ConnHandler: func(conn net.Conn) {
++					defer conn.Close()
++					io.Copy(conn, conn)
++				},
++			})
++			if err != nil {
++				t.Fatal(err)
++			}
++			srv := httptest.NewUnstartedServer(handler)
++			srv.EnableHTTP2 = true
++			srv.StartTLS()
++			t.Cleanup(srv.Close)
++			addr := srv.Listener.Addr().String()
++
++			var d dialCounter
++			makeTransport := func() http.RoundTripper {
++				return NewTransport(func(ctx context.Context) (net.Conn, error) {
++					d.dials.Add(1)
++					time.Sleep(20 * time.Millisecond)
++					c, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
++					if err != nil {
++						return nil, err
++					}
++					return d.track(c), nil
++				}, func(ctx context.Context, c net.Conn, _ bool) (net.Conn, error) {
++					tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
++					return tc, tc.HandshakeContext(ctx)
++				}, nil, nil, 0)
++			}
++			client, err := NewClient(&Config{
++				Host:        "example.com",
++				Path:        "/xhttp",
++				Mode:        mode,
++				ReuseConfig: &ReuseConfig{MaxConnections: "1"},
++			}, makeTransport, nil, false)
++			if err != nil {
++				t.Fatal(err)
++			}
++			t.Cleanup(func() { client.Close() })
++
++			const sessions = 30
++			var wg sync.WaitGroup
++			errs := make(chan error, sessions)
++			for i := 0; i < sessions; i++ {
++				wg.Add(1)
++				go func(i int) {
++					defer wg.Done()
++					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++					defer cancel()
++					conn, err := client.Dial(ctx)
++					if err != nil {
++						errs <- fmt.Errorf("session %d dial: %w", i, err)
++						return
++					}
++					defer conn.Close()
++					conn.SetDeadline(time.Now().Add(10 * time.Second))
++					msg := bytes.Repeat([]byte(fmt.Sprintf("session-%02d;", i)), 200)
++					if _, err := conn.Write(msg); err != nil {
++						errs <- fmt.Errorf("session %d write: %w", i, err)
++						return
++					}
++					got := make([]byte, len(msg))
++					if _, err := io.ReadFull(conn, got); err != nil {
++						errs <- fmt.Errorf("session %d read: %w", i, err)
++						return
++					}
++					if !bytes.Equal(got, msg) {
++						errs <- fmt.Errorf("session %d: echo mismatch", i)
++					}
++				}(i)
++			}
++			wg.Wait()
++			close(errs)
++			for err := range errs {
++				t.Error(err)
++			}
++			if got := d.dials.Load(); got != 1 {
++				t.Fatalf("%d sessions in %s with max-connections=1 made %d dials, want 1", sessions, mode, got)
++			}
++		})
++	}
++}
+diff --git a/transport/xhttp/dial_coalesce_stand_test.go b/transport/xhttp/dial_coalesce_stand_test.go
+new file mode 100644
+index 0000000..0db453c
+--- /dev/null
++++ b/transport/xhttp/dial_coalesce_stand_test.go
+@@ -0,0 +1,609 @@
++//go:build go1.24
++
++package xhttp
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"crypto/tls"
++	"fmt"
++	"io"
++	"net"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptest"
++)
++
++// The scenarios of the manual stand (mihomo -> relay -> Xray) on the full path
++// of the XHTTP client: NewClient and the XHTTP server over TLS h2 with a relay
++// between them that counts connections and can act as a block after the ClientHello.
++
++// standRelay is a TCP relay in front of the server. In block mode new connections
++// are accepted and read, but nothing goes upstream and nothing comes back. freeze
++// is how many of the next connections to freeze the same way while the path
++// works. delay (ns) is a pause before a connection goes upstream: TCP with the
++// client is up already, and the handshake is not instant, as on a link with an
++// RTT.
++type standRelay struct {
++	ln       net.Listener
++	upstream string
++	blocked  atomic.Bool
++	freeze   atomic.Int64
++	delay    atomic.Int64
++	accepted atomic.Int64
++	open     atomic.Int64
++	peak     atomic.Int64
++	mu       sync.Mutex
++	conns    map[net.Conn]struct{}
++}
++
++func newStandRelay(t *testing.T, upstream string) *standRelay {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	r := &standRelay{ln: ln, upstream: upstream, conns: map[net.Conn]struct{}{}}
++	t.Cleanup(func() {
++		ln.Close()
++		r.kill()
++	})
++	go r.serve()
++	return r
++}
++
++func (r *standRelay) addr() string { return r.ln.Addr().String() }
++
++func (r *standRelay) takeFreeze() bool {
++	for n := r.freeze.Load(); n > 0; n = r.freeze.Load() {
++		if r.freeze.CompareAndSwap(n, n-1) {
++			return true
++		}
++	}
++	return false
++}
++
++func (r *standRelay) track(c net.Conn) {
++	r.mu.Lock()
++	r.conns[c] = struct{}{}
++	r.mu.Unlock()
++}
++
++func (r *standRelay) untrack(c net.Conn) {
++	r.mu.Lock()
++	delete(r.conns, c)
++	r.mu.Unlock()
++}
++
++// kill drops every connection through the relay, like a broken path.
++func (r *standRelay) kill() {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	for c := range r.conns {
++		c.Close()
++	}
++}
++
++func (r *standRelay) reset() { r.accepted.Store(0); r.peak.Store(r.open.Load()) }
++
++func (r *standRelay) serve() {
++	for {
++		c, err := r.ln.Accept()
++		if err != nil {
++			return
++		}
++		r.accepted.Add(1)
++		n := r.open.Add(1)
++		for m := r.peak.Load(); n > m && !r.peak.CompareAndSwap(m, n); m = r.peak.Load() {
++		}
++		// Register before the goroutine starts: kill must not miss a
++		// connection just accepted.
++		r.track(c)
++		go func() {
++			defer r.open.Add(-1)
++			defer r.untrack(c)
++			defer c.Close()
++			if r.blocked.Load() || r.takeFreeze() {
++				io.Copy(io.Discard, c)
++				return
++			}
++			if d := r.delay.Load(); d > 0 {
++				time.Sleep(time.Duration(d))
++			}
++			up, err := net.Dial("tcp", r.upstream)
++			if err != nil {
++				return
++			}
++			r.track(up)
++			defer r.untrack(up)
++			defer up.Close()
++			done := make(chan struct{}, 2)
++			go func() { io.Copy(up, c); up.Close(); done <- struct{}{} }()
++			go func() { io.Copy(c, up); c.Close(); done <- struct{}{} }()
++			<-done
++			<-done
++		}()
++	}
++}
++
++// standServer is the XHTTP server over TLS h2 with an echo.
++func standServer(t *testing.T, mode string) string {
++	t.Helper()
++	handler, err := NewServerHandler(ServerOption{
++		Config: Config{Path: "/xhttp", Mode: mode, ScStreamUpServerSecs: "0"},
++		ConnHandler: func(conn net.Conn) {
++			defer conn.Close()
++			io.Copy(conn, conn)
++		},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	srv := httptest.NewUnstartedServer(handler)
++	srv.EnableHTTP2 = true
++	srv.StartTLS()
++	t.Cleanup(srv.Close)
++	return srv.Listener.Addr().String()
++}
++
++// standClient builds the XHTTP client the way vless.go does. wrap, when set,
++// wraps the transport maker from outside, as the flow governor does upstream.
++func standClient(t *testing.T, addr, mode string, reuse *ReuseConfig, wrap func(TransportMaker) TransportMaker) *Client {
++	t.Helper()
++	var mk TransportMaker = func() http.RoundTripper {
++		return NewTransport(func(ctx context.Context) (net.Conn, error) {
++			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
++		}, func(ctx context.Context, c net.Conn, _ bool) (net.Conn, error) {
++			tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
++			if err := tc.HandshakeContext(ctx); err != nil {
++				return nil, err
++			}
++			return tc, nil
++		}, nil, nil, 0)
++	}
++	if wrap != nil {
++		mk = wrap(mk)
++	}
++	client, err := NewClient(&Config{Host: "example.com", Path: "/xhttp", Mode: mode, ReuseConfig: reuse}, mk, nil, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { client.Close() })
++	return client
++}
++
++// echoSession sends size bytes through a session and checks the SHA-256.
++func echoSession(client *Client, timeout time.Duration, size int, seed int) error {
++	ctx, cancel := context.WithTimeout(context.Background(), timeout)
++	defer cancel()
++	conn, err := client.Dial(ctx)
++	if err != nil {
++		return fmt.Errorf("dial: %w", err)
++	}
++	defer conn.Close()
++	conn.SetDeadline(time.Now().Add(timeout))
++	msg := make([]byte, size)
++	for i := range msg {
++		msg[i] = byte((i*7 + seed) % 251)
++	}
++	errc := make(chan error, 1)
++	go func() {
++		_, err := conn.Write(msg)
++		errc <- err
++	}()
++	h := sha256.New()
++	if _, err := io.CopyN(h, conn, int64(size)); err != nil {
++		return fmt.Errorf("read: %w", err)
++	}
++	if err := <-errc; err != nil {
++		return fmt.Errorf("write: %w", err)
++	}
++	if want := sha256.Sum256(msg); !bytes.Equal(h.Sum(nil), want[:]) {
++		return fmt.Errorf("echo mismatch")
++	}
++	return nil
++}
++
++func sessions(client *Client, n int, timeout time.Duration, size int) (failed int64, firstErr error) {
++	var wg sync.WaitGroup
++	var fails atomic.Int64
++	var once sync.Once
++	for i := 0; i < n; i++ {
++		wg.Add(1)
++		go func(i int) {
++			defer wg.Done()
++			if err := echoSession(client, timeout, size, i); err != nil {
++				fails.Add(1)
++				once.Do(func() { firstErr = err })
++			}
++		}(i)
++	}
++	wg.Wait()
++	return fails.Load(), firstErr
++}
++
++// A working server, every mode: a cold burst of 50 sessions opens exactly
++// max-connections connections, a warm one none, and the data arrives intact.
++// Without reuse-settings a connection per session is intended and stays.
++func TestCoalesceDialsStandModes(t *testing.T) {
++	for _, mode := range []string{"stream-one", "stream-up", "packet-up"} {
++		for _, reuse := range []bool{true, false} {
++			name := mode + "/reuse"
++			if !reuse {
++				name = mode + "/noreuse"
++			}
++			t.Run(name, func(t *testing.T) {
++				leakCheck(t)
++				relay := newStandRelay(t, standServer(t, mode))
++				var rc *ReuseConfig
++				if reuse {
++					rc = &ReuseConfig{MaxConnections: "2"}
++				}
++				client := standClient(t, relay.addr(), mode, rc, nil)
++
++				if failed, err := sessions(client, 50, 10*time.Second, 32<<10); failed != 0 {
++					t.Fatalf("cold: %d of 50 sessions failed: %v", failed, err)
++				}
++				cold := relay.accepted.Load()
++				relay.reset()
++				if failed, err := sessions(client, 50, 10*time.Second, 32<<10); failed != 0 {
++					t.Fatalf("warm: %d of 50 sessions failed: %v", failed, err)
++				}
++				warm := relay.accepted.Load()
++				if failed, err := sessions(client, 3, 30*time.Second, 4<<20); failed != 0 {
++					t.Fatalf("4 MiB: %d of 3 sessions failed: %v", failed, err)
++				}
++				if reuse {
++					if cold != 2 || warm != 0 {
++						t.Fatalf("max-connections=2: cold burst opened %d connections, warm %d; want 2 and 0", cold, warm)
++					}
++				} else if cold != 50 {
++					t.Fatalf("without reuse-settings: cold burst opened %d connections, want one per session (50)", cold)
++				}
++			})
++		}
++	}
++}
++
++// An outer wrapper replaces DialTLSContext before the coalescing, as the flow
++// governor does upstream: coalescing works on top of it, and every connection goes through the wrapper.
++func TestCoalesceDialsStandWrappedDial(t *testing.T) {
++	leakCheck(t)
++	relay := newStandRelay(t, standServer(t, "stream-up"))
++	var wrapped atomic.Int64
++	wrap := func(mk TransportMaker) TransportMaker {
++		return func() http.RoundTripper {
++			rt := mk()
++			tr := rt.(*http.Transport)
++			dial := tr.DialTLSContext
++			tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
++				c, err := dial(ctx, network, addr)
++				if err == nil {
++					wrapped.Add(1)
++				}
++				return c, err
++			}
++			return rt
++		}
++	}
++	client := standClient(t, relay.addr(), "stream-up", &ReuseConfig{MaxConnections: "2"}, wrap)
++
++	if failed, err := sessions(client, 50, 10*time.Second, 32<<10); failed != 0 {
++		t.Fatalf("%d of 50 sessions failed: %v", failed, err)
++	}
++	if got := relay.accepted.Load(); got != 2 {
++		t.Fatalf("%d connections with an outer dial wrapper, want 2", got)
++	}
++	if got := wrapped.Load(); got != 2 {
++		t.Fatalf("outer wrapper saw %d connections, want 2", got)
++	}
++}
++
++// A block after the ClientHello on a cold pool: live connections are dropped,
++// new ones hang. Two waves of sessions open no more than two sockets per
++// transport (the leader and a backup: after the warm-up the client has a
++// history) and leave none hanging; once the block is lifted, sessions go at
++// once.
++func TestCoalesceDialsStandBlackhole(t *testing.T) {
++	leakCheck(t)
++	setDialTimeout(t, 2*time.Second)
++	relay := newStandRelay(t, standServer(t, "stream-one"))
++	client := standClient(t, relay.addr(), "stream-one", &ReuseConfig{MaxConnections: "2"}, nil)
++
++	if failed, err := sessions(client, 20, 10*time.Second, 1<<10); failed != 0 {
++		t.Fatalf("warm-up: %d of 20 sessions failed: %v", failed, err)
++	}
++	relay.blocked.Store(true)
++	relay.kill()
++	waitFor(t, "relayed connections to drop", 2*time.Second, func() bool { return relay.open.Load() == 0 })
++
++	for wave := 1; wave <= 2; wave++ {
++		relay.reset()
++		if failed, _ := sessions(client, 50, 700*time.Millisecond, 1<<10); failed != 50 {
++			t.Fatalf("wave %d: %d of 50 sessions failed, want all", wave, failed)
++		}
++		if got := relay.peak.Load(); got > 4 {
++			t.Fatalf("wave %d: %d sockets open at once, want at most 4", wave, got)
++		}
++		waitFor(t, "abandoned dials to end", time.Second, func() bool { return relay.open.Load() == 0 })
++	}
++
++	relay.blocked.Store(false)
++	relay.reset()
++	start := time.Now()
++	if failed, err := sessions(client, 30, 5*time.Second, 1<<10); failed != 0 {
++		t.Fatalf("after unblock: %d of 30 sessions failed: %v", failed, err)
++	}
++	if took := time.Since(start); took > time.Second {
++		t.Fatalf("recovery after unblock took %v", took)
++	}
++	if got := relay.accepted.Load(); got > 2 {
++		t.Fatalf("recovery opened %d connections, want at most 2", got)
++	}
++}
++
++// Downloads cut off mid-transfer do not break the pool: new sessions go over
++// the same connections, and no goroutines are left.
++func TestCoalesceDialsStandAborts(t *testing.T) {
++	leakCheck(t)
++	relay := newStandRelay(t, standServer(t, "stream-up"))
++	client := standClient(t, relay.addr(), "stream-up", &ReuseConfig{MaxConnections: "2"}, nil)
++
++	var wg sync.WaitGroup
++	for i := 0; i < 8; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++			defer cancel()
++			conn, err := client.Dial(ctx)
++			if err != nil {
++				return
++			}
++			conn.SetDeadline(time.Now().Add(5 * time.Second))
++			go conn.Write(make([]byte, 8<<20))
++			io.CopyN(io.Discard, conn, 256<<10)
++			conn.Close()
++		}()
++	}
++	wg.Wait()
++	if failed, err := sessions(client, 20, 10*time.Second, 256<<10); failed != 0 {
++		t.Fatalf("after aborts: %d of 20 sessions failed: %v", failed, err)
++	}
++	if got := relay.accepted.Load(); got != 2 {
++		t.Fatalf("%d connections, want 2", got)
++	}
++}
++
++// A page starts loading during a block, its sessions come one after another,
++// and the block is lifted in the middle of the burst. The hung leader does not
++// hold the burst: every session that came after the block was lifted gets
++// through, and some of those started during the block get the new connection
++// too. Only a few sockets are used.
++func TestCoalesceDialsStandBlockDuringPage(t *testing.T) {
++	leakCheck(t)
++	setDialTimeout(t, 3*time.Second)
++	relay := newStandRelay(t, standServer(t, "stream-one"))
++	client := standClient(t, relay.addr(), "stream-one", &ReuseConfig{MaxConnections: "2"}, nil)
++	relay.blocked.Store(true)
++
++	const n = 48
++	var unblocked atomic.Int64
++	time.AfterFunc(1200*time.Millisecond, func() {
++		unblocked.Store(time.Now().UnixNano())
++		relay.blocked.Store(false)
++	})
++	var wg sync.WaitGroup
++	var during, after, afterOK atomic.Int64
++	var firstErr atomic.Value
++	for i := 0; i < n; i++ {
++		time.Sleep(40 * time.Millisecond)
++		wg.Add(1)
++		go func(i int) {
++			defer wg.Done()
++			blocked := unblocked.Load() == 0
++			err := echoSession(client, 4*time.Second, 1<<10, i)
++			switch {
++			case blocked && err == nil:
++				during.Add(1)
++			case !blocked:
++				after.Add(1)
++				if err == nil {
++					afterOK.Add(1)
++				} else {
++					firstErr.CompareAndSwap(nil, err)
++				}
++			}
++		}(i)
++	}
++	wg.Wait()
++	if after.Load() == 0 {
++		t.Fatal("no session started after unblock")
++	}
++	if afterOK.Load() != after.Load() {
++		t.Fatalf("%d of %d sessions started after unblock failed: %v", after.Load()-afterOK.Load(), after.Load(), firstErr.Load())
++	}
++	if during.Load() == 0 {
++		t.Fatal("no session started during the block got the new connection")
++	}
++	if got := relay.peak.Load(); got > 6 {
++		t.Fatalf("%d sockets open at once, want a few", got)
++	}
++	t.Logf("started during block and passed: %d; after unblock: %d of %d; connections %d", during.Load(), afterOK.Load(), after.Load(), relay.accepted.Load())
++}
++
++// A block after the ClientHello, sessions coming without a break, real bounds:
++// a session waits 5 s, and the handshake takes 250 ms rather than being
++// instant. At the start comes a burst that itself starts the hung attempts:
++// its sessions start together with them and must connect over the next ones
++// rather than give up together with the hung ones. Under the block one attempt
++// hangs per transport; after the block is lifted, sessions started later pass.
++func TestCoalesceDialsStandRecoveryUnderLoad(t *testing.T) {
++	leakCheck(t)
++	// Lifting at 2 s falls just before the hung attempts are replaced (the
++	// best phase), at 2.4 s right after it (the worst: we wait for the next
++	// replacement).
++	for _, block := range []time.Duration{2 * time.Second, 2400 * time.Millisecond} {
++		t.Run(block.String(), func(t *testing.T) { standRecoveryUnderLoad(t, block) })
++	}
++}
++
++func standRecoveryUnderLoad(t *testing.T, block time.Duration) {
++	const xmux = 3
++	const total = 9 * time.Second
++	relay := newStandRelay(t, standServer(t, "stream-one"))
++	relay.delay.Store(int64(250 * time.Millisecond))
++	client := standClient(t, relay.addr(), "stream-one", &ReuseConfig{MaxConnections: fmt.Sprint(xmux)}, nil)
++	relay.blocked.Store(true)
++	time.AfterFunc(block, func() { relay.blocked.Store(false) })
++
++	type result struct {
++		start, end time.Duration
++		ok, burst  bool
++	}
++	var mu sync.Mutex
++	var all []result
++	var wg sync.WaitGroup
++	begin := time.Now()
++	run := func(i int, burst bool) {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			s := time.Since(begin)
++			err := echoSession(client, 5*time.Second, 1<<10, i)
++			mu.Lock()
++			all = append(all, result{s, time.Since(begin), err == nil, burst})
++			mu.Unlock()
++		}()
++	}
++	for i := 0; i < 32; i++ {
++		run(i, true)
++	}
++	for i := 32; time.Since(begin) < total; i++ {
++		time.Sleep(40 * time.Millisecond)
++		run(i, false)
++	}
++	wg.Wait()
++
++	firstOK := time.Duration(-1)
++	var burstOK, during, duringOK, after, afterFailed int
++	for _, r := range all {
++		if r.ok && (firstOK < 0 || r.end < firstOK) {
++			firstOK = r.end
++		}
++		switch {
++		case r.burst:
++			if r.ok {
++				burstOK++
++			}
++		case r.start < block:
++			during++
++			if r.ok {
++				duringOK++
++			}
++		default:
++			after++
++			if !r.ok {
++				afterFailed++
++			}
++		}
++	}
++	t.Logf("burst passed %d of 32; started during block passed %d of %d; after unblock failed %d of %d; first success %v after unblock; accepted %d, peak %d",
++		burstOK, duringOK, during, afterFailed, after, (firstOK - block).Round(100*time.Millisecond), relay.accepted.Load(), relay.peak.Load())
++	if burstOK != 32 {
++		t.Fatalf("burst that started the hanging attempts: %d of 32 passed", burstOK)
++	}
++	if afterFailed > 0 {
++		t.Fatalf("%d of %d sessions started after unblock failed", afterFailed, after)
++	}
++	// In the worst phase the path opens with the next replacement of the
++	// attempt: 2 s plus the handshake. The bound is a number rather than taken
++	// from the bound in the code: an attempt living longer would keep a working
++	// path closed even after the block is lifted.
++	if got := firstOK - block; got > 3*time.Second {
++		t.Fatalf("first session passed %v after unblock, want within 3s", got)
++	}
++	// Hung attempts replace each other rather than pile up: per transport, one
++	// hung attempt and one working connection while the relay notices the
++	// close.
++	if got := relay.peak.Load(); got > 2*xmux {
++		t.Fatalf("%d sockets open at once, want hanging attempts one at a time per transport", got)
++	}
++}
++
++// One frozen flow on a working path: the transport's first handshake hung,
++// the next one would pass at once. The burst waits no longer than the attempt
++// bound and passes in full, and the transport has one hung handshake.
++func TestCoalesceDialsStandFrozenHandshake(t *testing.T) {
++	leakCheck(t)
++	relay := newStandRelay(t, standServer(t, "stream-one"))
++	relay.delay.Store(int64(100 * time.Millisecond))
++	relay.freeze.Store(1)
++	client := standClient(t, relay.addr(), "stream-one", &ReuseConfig{MaxConnections: "1"}, nil)
++	start := time.Now()
++	failed, err := sessions(client, 30, 5*time.Second, 1<<10)
++	took := time.Since(start)
++	t.Logf("burst of 30 behind a frozen handshake: took %v, failed %d, accepted %d, peak %d", took.Round(10*time.Millisecond), failed, relay.accepted.Load(), relay.peak.Load())
++	if failed != 0 {
++		t.Fatalf("%d of 30 sessions failed: %v", failed, err)
++	}
++	if took > 3*time.Second {
++		t.Fatalf("burst behind one frozen handshake took %v", took)
++	}
++	if got := relay.accepted.Load(); got != 2 {
++		t.Fatalf("%d connections, want the frozen one and its replacement", got)
++	}
++}
++
++// A cold burst on three transports: TCP comes up at once, and the handshake is
++// slow. The coalescing keeps one connection per transport at any handshake
++// speed: there is no second ClientHello while the first one is going.
++func TestCoalesceDialsStandSlowHandshakeBurst(t *testing.T) {
++	leakCheck(t)
++	for _, delay := range []time.Duration{400 * time.Millisecond, 700 * time.Millisecond} {
++		upstream := standServer(t, "stream-one")
++		ln, err := net.Listen("tcp", "127.0.0.1:0")
++		if err != nil {
++			t.Fatal(err)
++		}
++		var accepted atomic.Int64
++		var conns sync.WaitGroup
++		go func() {
++			for {
++				c, err := ln.Accept()
++				if err != nil {
++					return
++				}
++				accepted.Add(1)
++				conns.Add(1)
++				go func() {
++					defer conns.Done()
++					defer c.Close()
++					time.Sleep(delay)
++					u, err := net.Dial("tcp", upstream)
++					if err != nil {
++						return
++					}
++					defer u.Close()
++					go func() { io.Copy(u, c); u.Close() }()
++					io.Copy(c, u)
++				}()
++			}
++		}()
++		client := standClient(t, ln.Addr().String(), "stream-one", &ReuseConfig{MaxConnections: "3"}, nil)
++		if failed, err := sessions(client, 16, 5*time.Second, 1<<10); failed != 0 {
++			t.Fatalf("handshake %v: %d of 16 sessions failed: %v", delay, failed, err)
++		}
++		if got := accepted.Load(); got != 3 {
++			t.Fatalf("handshake %v: %d connections for 16 sessions on 3 transports, want 3", delay, got)
++		}
++		client.Close()
++		ln.Close()
++		conns.Wait()
++	}
++}
+diff --git a/transport/xhttp/dial_coalesce_test.go b/transport/xhttp/dial_coalesce_test.go
+new file mode 100644
+index 0000000..b228be4
+--- /dev/null
++++ b/transport/xhttp/dial_coalesce_test.go
+@@ -0,0 +1,661 @@
++//go:build go1.24
++
++package xhttp
++
++import (
++	"context"
++	"crypto/tls"
++	"errors"
++	"net"
++	"os"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptest"
++	"github.com/metacubex/http/httptrace"
++)
++
++// dialCounter counts dials and the TCP connections they opened.
++type dialCounter struct {
++	dials   atomic.Int64
++	open    atomic.Int64
++	maxOpen atomic.Int64
++}
++
++func (d *dialCounter) track(c net.Conn) net.Conn {
++	n := d.open.Add(1)
++	for m := d.maxOpen.Load(); n > m && !d.maxOpen.CompareAndSwap(m, n); m = d.maxOpen.Load() {
++	}
++	return &countedConn{Conn: c, d: d}
++}
++
++type countedConn struct {
++	net.Conn
++	d    *dialCounter
++	once sync.Once
++}
++
++func (c *countedConn) Close() error {
++	c.once.Do(func() { c.d.open.Add(-1) })
++	return c.Conn.Close()
++}
++
++// coalescedTestTransport builds the XHTTP h2 transport the way vless.go does
++// and wraps it in dial coalescing. delay stands for the RTT to the server.
++func coalescedTestTransport(t *testing.T, addr string, d *dialCounter, delay time.Duration) http.RoundTripper {
++	t.Helper()
++	mk := CoalesceDials(func() http.RoundTripper {
++		return NewTransport(func(ctx context.Context) (net.Conn, error) {
++			d.dials.Add(1)
++			if delay > 0 {
++				select {
++				case <-time.After(delay):
++				case <-ctx.Done():
++					return nil, ctx.Err()
++				}
++			}
++			c, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
++			if err != nil {
++				return nil, err
++			}
++			return d.track(c), nil
++		}, func(ctx context.Context, c net.Conn, _ bool) (net.Conn, error) {
++			tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
++			if err := tc.HandshakeContext(ctx); err != nil {
++				return nil, err
++			}
++			return tc, nil
++		}, nil, nil, 0)
++	})
++	rt := mk()
++	if _, ok := rt.(*coalescingTransport); !ok {
++		t.Fatalf("h2 transport was not wrapped: %T", rt)
++	}
++	t.Cleanup(func() { rt.(*coalescingTransport).CloseIdleConnections() })
++	return rt
++}
++
++func h2TestServer(t *testing.T, maxStreams uint32, handler http.HandlerFunc) string {
++	t.Helper()
++	srv := httptest.NewUnstartedServer(handler)
++	srv.EnableHTTP2 = true
++	if maxStreams > 0 {
++		srv.Config.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: int(maxStreams)}
++	}
++	srv.StartTLS()
++	t.Cleanup(srv.Close)
++	return srv.Listener.Addr().String()
++}
++
++// blackholeServer accepts TCP, reads the ClientHello and never answers: this
++// is what a handshake blocked after the ClientHello looks like.
++func blackholeServer(t *testing.T) string {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	var mu sync.Mutex
++	var conns []net.Conn
++	t.Cleanup(func() {
++		ln.Close()
++		mu.Lock()
++		for _, c := range conns {
++			c.Close()
++		}
++		mu.Unlock()
++	})
++	go func() {
++		for {
++			c, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			mu.Lock()
++			conns = append(conns, c)
++			mu.Unlock()
++			go func() {
++				b := make([]byte, 4096)
++				for {
++					if _, err := c.Read(b); err != nil {
++						return
++					}
++				}
++			}()
++		}
++	}()
++	return ln.Addr().String()
++}
++
++func setDialTimeout(t *testing.T, d time.Duration) {
++	old, oldAttempt, oldTCP := coalescedDialTimeout, coalescedAttemptTimeout, coalescedTCPTimeout
++	coalescedDialTimeout, coalescedAttemptTimeout, coalescedTCPTimeout = d, d, d
++	t.Cleanup(func() { coalescedDialTimeout, coalescedAttemptTimeout, coalescedTCPTimeout = old, oldAttempt, oldTCP })
++}
++
++func setBackupAfter(t *testing.T, d time.Duration) {
++	old := coalescedBackupAfter
++	coalescedBackupAfter = d
++	t.Cleanup(func() { coalescedBackupAfter = old })
++}
++
++// roundTripTimeout caps a request that has no deadline of its own: a test
++// with broken coalescing must fail rather than hang.
++const roundTripTimeout = 10 * time.Second
++
++func roundTrip(rt http.RoundTripper, ctx context.Context) error {
++	if _, ok := ctx.Deadline(); !ok {
++		var cancel context.CancelFunc
++		ctx, cancel = context.WithTimeout(ctx, roundTripTimeout)
++		defer cancel()
++	}
++	req, err := http.NewRequestWithContext(ctx, "GET", "https://example.com/", nil)
++	if err != nil {
++		return err
++	}
++	resp, err := rt.RoundTrip(req)
++	if err != nil {
++		return err
++	}
++	return resp.Body.Close()
++}
++
++// Concurrent requests, each with its own deadline. Returns the number of
++// failures and the time by which the last one ended.
++func burst(rt http.RoundTripper, n int, timeout time.Duration) (failed int64, took time.Duration) {
++	var wg sync.WaitGroup
++	var fails atomic.Int64
++	start := time.Now()
++	for i := 0; i < n; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			ctx, cancel := context.WithTimeout(context.Background(), timeout)
++			defer cancel()
++			if roundTrip(rt, ctx) != nil {
++				fails.Add(1)
++			}
++		}()
++	}
++	wg.Wait()
++	return fails.Load(), time.Since(start)
++}
++
++func TestCoalesceDialsColdBurst(t *testing.T) {
++	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
++	var d dialCounter
++	rt := coalescedTestTransport(t, addr, &d, 30*time.Millisecond)
++
++	failed, _ := burst(rt, 100, 10*time.Second)
++	if failed != 0 {
++		t.Fatalf("%d of 100 requests failed", failed)
++	}
++	if got := d.dials.Load(); got != 1 {
++		t.Fatalf("cold burst of 100 requests made %d dials, want 1", got)
++	}
++	// A warm pool: no new connections.
++	if failed, _ := burst(rt, 100, 10*time.Second); failed != 0 {
++		t.Fatalf("%d of 100 warm requests failed", failed)
++	}
++	if got := d.dials.Load(); got != 1 {
++		t.Fatalf("warm burst dialed again: %d dials total", got)
++	}
++}
++
++// The handshake hangs: exactly one socket is in flight. The followers do not
++// each run a dial of their own; attempts go one after another, one per bound,
++// while the sessions still need a connection; after that no sockets are left.
++func TestCoalesceDialsBlackhole(t *testing.T) {
++	setDialTimeout(t, 300*time.Millisecond)
++	addr := blackholeServer(t)
++	var d dialCounter
++	rt := coalescedTestTransport(t, addr, &d, 0)
++
++	failed, _ := burst(rt, 20, 1500*time.Millisecond)
++	if failed != 20 {
++		t.Fatalf("%d of 20 requests failed, want all", failed)
++	}
++	if got := d.maxOpen.Load(); got != 1 {
++		t.Fatalf("%d TCP connections open at once, want 1", got)
++	}
++	// 1.5 s sessions with a 300 ms attempt bound: five attempts, a sixth on
++	// the edge.
++	if got := d.dials.Load(); got < 4 || got > 6 {
++		t.Fatalf("%d dials, want one per attempt bound: 4 to 6", got)
++	}
++	waitFor(t, "sockets to close", time.Second, func() bool { return d.open.Load() == 0 })
++}
++
++// The connection reached MAX_CONCURRENT_STREAMS: requests do not hang, and
++// extra connections open one at a time, not one per request.
++func TestCoalesceDialsStreamLimit(t *testing.T) {
++	addr := h2TestServer(t, 5, func(w http.ResponseWriter, r *http.Request) {
++		time.Sleep(300 * time.Millisecond)
++		w.Write([]byte("ok"))
++	})
++	var d dialCounter
++	rt := coalescedTestTransport(t, addr, &d, 20*time.Millisecond)
++
++	failed, took := burst(rt, 30, 10*time.Second)
++	if failed != 0 {
++		t.Fatalf("%d of 30 requests failed", failed)
++	}
++	if got := d.dials.Load(); got > 10 {
++		t.Fatalf("30 requests over a 5-stream limit made %d dials", got)
++	}
++	if took > 3*time.Second {
++		t.Fatalf("30 requests took %v", took)
++	}
++}
++
++// With reuse-settings every transport holds one connection: max-connections
++// bounds the sockets again.
++func TestCoalesceDialsReuseManager(t *testing.T) {
++	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
++	var d dialCounter
++	m, err := NewReuseManager(&ReuseConfig{MaxConnections: "2"}, func() http.RoundTripper {
++		return coalescedTestTransport(t, addr, &d, 30*time.Millisecond)
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { m.Close() })
++
++	var wg sync.WaitGroup
++	var fails atomic.Int64
++	for i := 0; i < 50; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			rt := m.GetTransport()
++			defer rt.(*ReuseTransport).Close()
++			if roundTrip(rt, context.Background()) != nil {
++				fails.Add(1)
++			}
++		}()
++	}
++	wg.Wait()
++	if got := fails.Load(); got != 0 {
++		t.Fatalf("%d of 50 sessions failed", got)
++	}
++	if got := d.dials.Load(); got != 2 {
++		t.Fatalf("max-connections=2 with 50 sessions made %d dials, want 2", got)
++	}
++}
++
++// The leader's request left while the dial was going: the dial is not dropped,
++// its connection goes to the others. The dial is slow before TCP, but the
++// backup is not what this is about.
++func TestCoalesceDialsLeaderGivesUp(t *testing.T) {
++	setBackupAfter(t, time.Second)
++	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
++	var d dialCounter
++	rt := coalescedTestTransport(t, addr, &d, 300*time.Millisecond)
++
++	ctx, cancel := context.WithCancel(context.Background())
++	leaderDone := make(chan error, 1)
++	go func() { leaderDone <- roundTrip(rt, ctx) }()
++	time.Sleep(50 * time.Millisecond)
++
++	var wg sync.WaitGroup
++	var fails atomic.Int64
++	for i := 0; i < 10; i++ {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			if roundTrip(rt, context.Background()) != nil {
++				fails.Add(1)
++			}
++		}()
++	}
++	time.Sleep(50 * time.Millisecond)
++	cancel()
++	if err := <-leaderDone; err == nil {
++		t.Fatal("leader request succeeded despite being canceled")
++	}
++	wg.Wait()
++	if got := fails.Load(); got != 0 {
++		t.Fatalf("%d of 10 followers failed", got)
++	}
++	if got := d.dials.Load(); got != 1 {
++		t.Fatalf("%d dials, want 1", got)
++	}
++}
++
++// A follower whose request is cancelled leaves at once, not waiting for a hung leader.
++func TestCoalesceDialsFollowerGivesUp(t *testing.T) {
++	setDialTimeout(t, 5*time.Second)
++	addr := blackholeServer(t)
++	var d dialCounter
++	rt := coalescedTestTransport(t, addr, &d, 0)
++
++	leaderCtx, cancelLeader := context.WithTimeout(context.Background(), 2*time.Second)
++	defer cancelLeader()
++	leaderDone := make(chan struct{})
++	go func() {
++		roundTrip(rt, leaderCtx)
++		close(leaderDone)
++	}()
++	// The leader must not outlive the test and show up in the next one's leak check.
++	defer func() {
++		cancelLeader()
++		select {
++		case <-leaderDone:
++		case <-time.After(5 * time.Second):
++			t.Error("leader round trip did not return after cancel")
++		}
++	}()
++	time.Sleep(50 * time.Millisecond)
++
++	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
++	defer cancel()
++	start := time.Now()
++	if err := roundTrip(rt, ctx); err == nil {
++		t.Fatal("follower succeeded against a blackhole")
++	}
++	if took := time.Since(start); took > time.Second {
++		t.Fatalf("canceled follower returned after %v", took)
++	}
++}
++
++// An error does not stick: the next request dials again.
++func TestCoalesceDialsRedialAfterFailure(t *testing.T) {
++	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
++	var calls atomic.Int64
++	rt := CoalesceDials(func() http.RoundTripper {
++		return NewTransport(func(ctx context.Context) (net.Conn, error) {
++			if calls.Add(1) == 1 {
++				return nil, errors.New("first dial fails")
++			}
++			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
++		}, func(ctx context.Context, c net.Conn, _ bool) (net.Conn, error) {
++			tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
++			return tc, tc.HandshakeContext(ctx)
++		}, nil, nil, 0)
++	})()
++	defer rt.(*coalescingTransport).CloseIdleConnections()
++
++	if err := roundTrip(rt, context.Background()); err == nil {
++		t.Fatal("first request succeeded, want the dial error")
++	}
++	if err := roundTrip(rt, context.Background()); err != nil {
++		t.Fatalf("second request: %v", err)
++	}
++}
++
++// The XHTTP client's own GotConn is still called.
++func TestCoalesceDialsKeepsClientTrace(t *testing.T) {
++	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
++	var d dialCounter
++	rt := coalescedTestTransport(t, addr, &d, 0)
++
++	var got atomic.Bool
++	ctx := httptrace.WithClientTrace(context.Background(), &httptrace.ClientTrace{
++		GotConn: func(httptrace.GotConnInfo) { got.Store(true) },
++	})
++	if err := roundTrip(rt, ctx); err != nil {
++		t.Fatal(err)
++	}
++	if !got.Load() {
++		t.Fatal("caller's GotConn hook was not called")
++	}
++}
++
++func TestCoalesceDialsPassThrough(t *testing.T) {
++	if CoalesceDials(nil) != nil {
++		t.Fatal("nil maker must stay nil")
++	}
++	dialRaw := func(context.Context) (net.Conn, error) { return nil, errors.New("unused") }
++	wrapTLS := func(_ context.Context, c net.Conn, _ bool) (net.Conn, error) { return c, nil }
++	for _, alpn := range [][]string{{"http/1.1"}, {"h3"}} {
++		rt := CoalesceDials(func() http.RoundTripper { return NewTransport(dialRaw, wrapTLS, nil, alpn, 0) })()
++		if _, ok := rt.(*coalescingTransport); ok {
++			t.Fatalf("alpn %v transport was wrapped", alpn)
++		}
++	}
++}
++
++// returnsWithin fails the test if fn has not returned within d, instead of
++// hanging along with it.
++func returnsWithin(t *testing.T, d time.Duration, what string, fn func()) {
++	t.Helper()
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		fn()
++	}()
++	select {
++	case <-done:
++	case <-time.After(d):
++		t.Fatalf("%s did not return within %v", what, d)
++	}
++}
++
++func TestBoundedDialTimeout(t *testing.T) {
++	setDialTimeout(t, 100*time.Millisecond)
++	start := time.Now()
++	var err error
++	returnsWithin(t, 2*time.Second, "bounded dial", func() {
++		_, err = boundedDial(context.Background(), func(ctx context.Context, _, _ string) (net.Conn, error) {
++			select {
++			case <-ctx.Done():
++				return nil, ctx.Err()
++			case <-time.After(3 * time.Second):
++				return nil, errors.New("dial context was never canceled")
++			}
++		}, "tcp", "x")
++	})
++	if !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatalf("err = %v, want deadline exceeded", err)
++	}
++	if took := time.Since(start); took > time.Second {
++		t.Fatalf("bounded dial returned after %v", took)
++	}
++
++	// A successful dial: its context is not cancelled afterwards.
++	var dialCtx context.Context
++	c1, c2 := net.Pipe()
++	defer c2.Close()
++	conn, err := boundedDial(context.Background(), func(ctx context.Context, _, _ string) (net.Conn, error) {
++		dialCtx = ctx
++		return c1, nil
++	}, "tcp", "x")
++	if err != nil || conn != c1 {
++		t.Fatalf("conn, err = %v, %v", conn, err)
++	}
++	time.Sleep(200 * time.Millisecond)
++	if dialCtx.Err() != nil {
++		t.Fatalf("dial context canceled after a successful dial: %v", dialCtx.Err())
++	}
++	conn.Close()
++}
++
++// An abort after the dial has returned does nothing: the context of a
++// successful connection is not cancelled.
++func TestGuardedDialAbortAfterDone(t *testing.T) {
++	g, ctx := newGuardedDial(context.Background())
++	c1, c2 := net.Pipe()
++	defer c2.Close()
++	conn, err := g.run(ctx, coalescedDialTimeout, func(context.Context, string, string) (net.Conn, error) { return c1, nil }, "tcp", "x")
++	if err != nil || conn != c1 {
++		t.Fatalf("conn, err = %v, %v", conn, err)
++	}
++	g.abort(errCoalescedDialAbandoned)
++	if ctx.Err() != nil {
++		t.Fatalf("context canceled after the dial returned: %v", ctx.Err())
++	}
++	conn.Close()
++}
++
++// The leader has dialed, but the connection is unusable: the handshake went
++// through, h2 never started. Followers do not hang: they either get the same
++// error or dial by themselves, and the next request goes over a working connection.
++func TestCoalesceDialsUnusableLeaderConn(t *testing.T) {
++	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
++	var calls atomic.Int64
++	rt := CoalesceDials(func() http.RoundTripper {
++		return NewTransport(func(ctx context.Context) (net.Conn, error) {
++			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
++		}, func(ctx context.Context, c net.Conn, _ bool) (net.Conn, error) {
++			tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
++			if err := tc.HandshakeContext(ctx); err != nil {
++				return nil, err
++			}
++			if calls.Add(1) == 1 {
++				tc.Close()
++			}
++			return tc, nil
++		}, nil, nil, 0)
++	})()
++	defer rt.(*coalescingTransport).CloseIdleConnections()
++
++	start := time.Now()
++	burst(rt, 5, 5*time.Second)
++	if took := time.Since(start); took > 2*time.Second {
++		t.Fatalf("requests behind an unusable leader connection took %v", took)
++	}
++	if calls.Load() < 1 {
++		t.Fatal("no dial happened")
++	}
++	if err := roundTrip(rt, context.Background()); err != nil {
++		t.Fatalf("request after the unusable connection: %v", err)
++	}
++}
++
++// slowFirstWrite delays the first write: net/http writes the h2 preface while
++// it sets the connection up, that is, before it puts it in the pool.
++type slowFirstWrite struct {
++	net.Conn
++	once  sync.Once
++	delay time.Duration
++}
++
++func (c *slowFirstWrite) Write(b []byte) (int, error) {
++	c.once.Do(func() { time.Sleep(c.delay) })
++	return c.Conn.Write(b)
++}
++
++// A request comes when the leader's dial has returned and the connection is not
++// in the pool yet (net/http is setting up h2): it waits for the leader's connection rather than dialing.
++func TestCoalesceDialsPublicationWindow(t *testing.T) {
++	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
++	var dials atomic.Int64
++	dialed := make(chan struct{})
++	rt := CoalesceDials(func() http.RoundTripper {
++		return NewTransport(func(ctx context.Context) (net.Conn, error) {
++			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
++		}, func(ctx context.Context, c net.Conn, _ bool) (net.Conn, error) {
++			tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
++			if err := tc.HandshakeContext(ctx); err != nil {
++				return nil, err
++			}
++			if dials.Add(1) == 1 {
++				defer close(dialed)
++			}
++			return &slowFirstWrite{Conn: tc, delay: 150 * time.Millisecond}, nil
++		}, nil, nil, 0)
++	})()
++	defer rt.(*coalescingTransport).CloseIdleConnections()
++
++	first := make(chan error, 1)
++	go func() { first <- roundTrip(rt, context.Background()) }()
++	select {
++	case <-dialed:
++	case <-time.After(5 * time.Second):
++		t.Fatal("first dial did not finish")
++	}
++	// The dial has returned; the connection takes another 150 ms to set up.
++	time.Sleep(20 * time.Millisecond)
++	if err := roundTrip(rt, context.Background()); err != nil {
++		t.Fatalf("second request: %v", err)
++	}
++	if err := <-first; err != nil {
++		t.Fatalf("first request: %v", err)
++	}
++	if got := dials.Load(); got != 1 {
++		t.Fatalf("request in the publication window made its own dial: %d dials, want 1", got)
++	}
++}
++
++// The leader hung. While the attempt hangs, the followers wait for it and
++// start no second one. An attempt aborted by its deadline does not hand out
++// its error: the next one is started by a follower whose session still waits,
++// and the others queue behind it. Attempts go one after another, one socket is
++// in flight, and every socket closes when nobody is left to wait.
++func TestCoalesceDialsSequentialAttempts(t *testing.T) {
++	setDialTimeout(t, 400*time.Millisecond)
++	addr := blackholeServer(t)
++	var d dialCounter
++	rt := coalescedTestTransport(t, addr, &d, 0)
++
++	var wg sync.WaitGroup
++	var errs [3]error
++	for i := range errs {
++		wg.Add(1)
++		go func(i int) {
++			defer wg.Done()
++			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
++			defer cancel()
++			errs[i] = roundTrip(rt, ctx)
++		}(i)
++		time.Sleep(20 * time.Millisecond)
++	}
++	time.Sleep(200 * time.Millisecond)
++	if got := d.dials.Load(); got != 1 {
++		t.Fatalf("%d dials behind a hanging attempt, want 1", got)
++	}
++	wg.Wait()
++	// The leader and two or three more attempts, at a 400 ms bound, in 1.5 s.
++	if got := d.dials.Load(); got < 3 || got > 4 {
++		t.Fatalf("%d dials in 1.5s with a 400ms attempt bound, want one after another: 3 or 4", got)
++	}
++	if got := d.maxOpen.Load(); got != 1 {
++		t.Fatalf("%d sockets open at once, want 1", got)
++	}
++	for i, err := range errs[1:] {
++		if errors.Is(err, os.ErrDeadlineExceeded) {
++			t.Fatalf("waiter %d got the timed-out attempt's error instead of a new attempt", i+1)
++		}
++	}
++	waitFor(t, "abandoned dials to close", time.Second, func() bool { return d.open.Load() == 0 })
++}
++
++// A request got a connection, the connection did not take it, and net/http
++// searches again. net/http starts the dial of the earlier search on a
++// goroutine of its own, and it may begin after the dial of the new one: it
++// leaves the new search's wait alone. A dial that comes late for a search
++// that has found its connection is needed by nobody.
++func TestCoalesceDialsLateDialOfEarlierGetConn(t *testing.T) {
++	rt := &dialRoundTrip{donec: make(chan struct{})}
++	rt.getConn()
++	rt.gotConn()
++	rt.getConn()
++	c2, retried, done := rt.startDial()
++	if done || !retried {
++		t.Fatalf("dial of the second getConn: done=%v retried=%v, want a retried dial", done, retried)
++	}
++	if _, _, done := rt.startDial(); done {
++		t.Fatal("a late dial of the first getConn was refused while the second still waits")
++	}
++	select {
++	case <-c2:
++		t.Fatal("a late dial of the first getConn released the second getConn's dial")
++	default:
++	}
++	rt.gotConn()
++	select {
++	case <-c2:
++	default:
++		t.Fatal("GotConn did not release the dial")
++	}
++	if _, _, done := rt.startDial(); !done {
++		t.Fatal("a dial after the last getConn got a connection was not refused")
++	}
++	rt.finish()
++	if _, _, done := rt.startDial(); !done {
++		t.Fatal("a dial after RoundTrip returned was not refused")
++	}
++}

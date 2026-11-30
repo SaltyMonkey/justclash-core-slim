@@ -1,16 +1,17 @@
 Reject HTTP provider downloads that exceed size-limit.
 
 A truncated body can still parse and overwrite the working cache.
-Read one byte past the limit and reject oversized responses before
-hashing or parsing them. An exact fit is accepted, and nonpositive
-limits continue to allow downloads of any size.
+Reject oversized responses immediately from Content-Length when known,
+or read one byte past the limit and reject them before hashing or
+parsing. An exact fit is accepted, and nonpositive limits continue to
+allow downloads of any size.
 
 diff --git a/component/resource/fetcher_size_limit_test.go b/component/resource/fetcher_size_limit_test.go
 new file mode 100644
 index 0000000..b71229a
 --- /dev/null
 +++ b/component/resource/fetcher_size_limit_test.go
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,112 @@
 +package resource
 +
 +import (
@@ -23,57 +24,105 @@ index 0000000..b71229a
 +	"time"
 +)
 +
++func prepareSizedTestFetcher(t *testing.T, limit int64, cached string, handler http.HandlerFunc) (*Fetcher[string], *bool) {
++	t.Helper()
++	fetcher := newTestHTTPFetcher(t, time.Hour, handler)
++	fetcher.Vehicle().(*HTTPVehicle).sizeLimit = limit
++	if _, _, err := fetcher.SideUpdate([]byte(cached)); err != nil {
++		t.Fatalf("cannot seed provider cache: %T", err)
++	}
++	parsed := false
++	fetcher.parser = func(buf []byte) (string, error) {
++		parsed = true
++		return string(buf), nil
++	}
++	return fetcher, &parsed
++}
++
 +func TestProviderDownloadSizeLimit(t *testing.T) {
 +	const body = "first\nsecond\n"
 +	const cached = "previous\n"
 +
-+	for _, tc := range []struct {
-+		name   string
-+		limit  int64
-+		reject bool
-+	}{
-+		{name: "above limit", limit: int64(len(body) - 1), reject: true},
-+		{name: "exact limit", limit: int64(len(body))},
-+		{name: "below limit", limit: int64(len(body) + 1)},
-+		{name: "zero limit"},
-+		{name: "negative limit", limit: -1},
-+		{name: "largest limit", limit: math.MaxInt64},
-+	} {
-+		t.Run(tc.name, func(t *testing.T) {
-+			fetcher := newTestHTTPFetcher(t, time.Hour, func(w http.ResponseWriter, _ *http.Request) {
-+				_, _ = io.WriteString(w, body)
-+			})
-+			vehicle := fetcher.Vehicle().(*HTTPVehicle)
-+			vehicle.sizeLimit = tc.limit
-+			if _, _, err := fetcher.SideUpdate([]byte(cached)); err != nil {
-+				t.Fatalf("cannot seed provider cache: %T", err)
-+			}
++	for _, chunked := range []bool{false, true} {
++		mode := "content-length"
++		if chunked {
++			mode = "chunked"
++		}
++		t.Run(mode, func(t *testing.T) {
++			for _, tc := range []struct {
++				name   string
++				limit  int64
++				reject bool
++			}{
++				{name: "above limit", limit: int64(len(body) - 1), reject: true},
++				{name: "exact limit", limit: int64(len(body))},
++				{name: "below limit", limit: int64(len(body) + 1)},
++				{name: "zero limit"},
++				{name: "negative limit", limit: -1},
++				{name: "largest limit", limit: math.MaxInt64},
++			} {
++				t.Run(tc.name, func(t *testing.T) {
++					fetcher, parsed := prepareSizedTestFetcher(t, tc.limit, cached, func(w http.ResponseWriter, _ *http.Request) {
++						if chunked {
++							w.WriteHeader(http.StatusOK)
++						}
++						_, _ = io.WriteString(w, body)
++						if chunked {
++							if fl, ok := w.(http.Flusher); ok {
++								fl.Flush()
++							}
++						}
++					})
++					got, _, err := fetcher.Update()
++					wantCache := body
++					if tc.reject {
++						if err == nil || !strings.Contains(err.Error(), "exceeds size-limit") {
++							t.Error("expected an oversized response error")
++						}
++						if *parsed {
++							t.Error("oversized response reached the parser")
++						}
++						wantCache = cached
++					} else if err != nil || got != body {
++						t.Fatalf("expected the complete body, got %q and error type %T", got, err)
++					}
 +
-+			parsed := false
-+			fetcher.parser = func(buf []byte) (string, error) {
-+				parsed = true
-+				return string(buf), nil
-+			}
-+			got, _, err := fetcher.Update()
-+			wantCache := body
-+			if tc.reject {
-+				if err == nil || !strings.Contains(err.Error(), "exceeds size-limit") {
-+					t.Error("expected an oversized response error")
-+				}
-+				if parsed {
-+					t.Error("oversized response reached the parser")
-+				}
-+				wantCache = cached
-+			} else if err != nil || got != body {
-+				t.Fatalf("expected the complete body, got %q and error type %T", got, err)
-+			}
-+
-+			data, err := os.ReadFile(vehicle.Path())
-+			if err != nil || string(data) != wantCache {
-+				t.Fatalf("cache = %q, want %q, error type %T", data, wantCache, err)
++					data, err := os.ReadFile(fetcher.Vehicle().Path())
++					if err != nil || string(data) != wantCache {
++						t.Fatalf("cache = %q, want %q, error type %T", data, wantCache, err)
++					}
++				})
 +			}
 +		})
 +	}
++
++	t.Run("content-length skips reading body", func(t *testing.T) {
++		release := make(chan struct{})
++		t.Cleanup(func() { close(release) })
++
++		fetcher, parsed := prepareSizedTestFetcher(t, 16, cached, func(w http.ResponseWriter, r *http.Request) {
++			w.Header().Set("Content-Length", "1024")
++			w.WriteHeader(http.StatusOK)
++			if fl, ok := w.(http.Flusher); ok {
++				fl.Flush()
++			}
++			select {
++			case <-r.Context().Done():
++			case <-release:
++			}
++		})
++		_, _, err := fetcher.Update()
++		if err == nil || !strings.Contains(err.Error(), "exceeds size-limit of 16 bytes") {
++			t.Fatalf("err = %v, want size-limit error", err)
++		}
++		if *parsed {
++			t.Fatal("oversized response reached the parser")
++		}
++		data, err := os.ReadFile(fetcher.Vehicle().Path())
++		if err != nil || string(data) != cached {
++			t.Fatalf("cache = %q, want %q, error type %T", data, cached, err)
++		}
++	})
 +}
 diff --git a/component/resource/vehicle.go b/component/resource/vehicle.go
 index 7f170a3..7895c63 100644
@@ -89,9 +138,12 @@ index 7f170a3..7895c63 100644
  	"os"
  	"path/filepath"
  	"time"
-@@ -165,13 +167,17 @@ func (h *HTTPVehicle) Read(ctx context.Context, oldHash utils.HashType) (buf []b
+@@ -165,13 +167,20 @@ func (h *HTTPVehicle) Read(ctx context.Context, oldHash utils.HashType) (buf []b
  		return
  	}
++	if h.sizeLimit > 0 && resp.ContentLength > h.sizeLimit {
++		return nil, hash, fmt.Errorf("provider response exceeds size-limit of %d bytes", h.sizeLimit)
++	}
  	var reader io.Reader = resp.Body
 -	if h.sizeLimit > 0 {
 -		reader = io.LimitReader(reader, h.sizeLimit)

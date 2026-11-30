@@ -1,8 +1,96 @@
 Skip DEBUG event formatting when neither the terminal nor log subscribers need it.
 
-Upstream PR: https://github.com/MetaCubeX/mihomo/pull/3430
+Extended downstream version of upstream PR: https://github.com/MetaCubeX/mihomo/pull/3430
 Upstream commit: c369a9890d685bceca65106b740e568d96aaebc0
 
+Downstream extensions: guard remaining hot-path log.Debugln calls in
+component/sniffer, listener/sing_tun, and tunnel with log.DebugEnabled() so
+argument formatting and interface boxing are skipped when DEBUG is inactive.
+
+diff --git a/component/sniffer/dispatcher.go b/component/sniffer/dispatcher.go
+index 3f5180e..42223d0 100644
+--- a/component/sniffer/dispatcher.go
++++ b/component/sniffer/dispatcher.go
+@@ -94,7 +94,7 @@ func (sd *Dispatcher) UDPSniff(packet C.PacketAdapter, packetSender C.PacketSend
+ 					replaceDomain := func(metadata *C.Metadata, host string) {
+ 						if sd.domainCanReplace(host) {
+ 							replaceDomain(metadata, host, overrideDest)
+-						} else {
++						} else if log.DebugEnabled() {
+ 							log.Debugln("[Sniffer] Skip sni[%s]", host)
+ 						}
+ 					}
+@@ -139,7 +139,9 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool
+ 		dst := metadata.AddrPort()
+ 		if !forceSniffer {
+ 			if count, ok := sd.skipList.Get(dst); ok && count > 5 {
+-				log.Debugln("[Sniffer] Skip sniffing[%s] due to multiple failures", dst)
++				if log.DebugEnabled() {
++					log.Debugln("[Sniffer] Skip sniffing[%s] due to multiple failures", dst)
++				}
+ 				return false
+ 			}
+ 		}
+@@ -149,12 +151,16 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool
+ 			if !forceSniffer {
+ 				sd.cacheSniffFailed(metadata)
+ 			}
+-			log.Debugln("[Sniffer] All sniffing sniff failed with from [%s:%d] to [%s:%d]", metadata.SrcIP, metadata.SrcPort, metadata.String(), metadata.DstPort)
++			if log.DebugEnabled() {
++				log.Debugln("[Sniffer] All sniffing sniff failed with from [%s:%d] to [%s:%d]", metadata.SrcIP, metadata.SrcPort, metadata.String(), metadata.DstPort)
++			}
+ 			return false
+ 		}
+ 
+ 		if !sd.domainCanReplace(host) {
+-			log.Debugln("[Sniffer] Skip sni[%s]", host)
++			if log.DebugEnabled() {
++				log.Debugln("[Sniffer] Skip sni[%s]", host)
++			}
+ 			return false
+ 		}
+ 
+@@ -169,11 +175,13 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool
+ func replaceDomain(metadata *C.Metadata, host string, overrideDest bool) {
+ 	metadata.SniffHost = host
+ 	if overrideDest {
+-		log.Debugln("[Sniffer] Sniff %s [%s]-->[%s] success, replace domain [%s]-->[%s]",
+-			metadata.NetWork,
+-			metadata.SourceDetail(),
+-			metadata.RemoteAddress(),
+-			metadata.Host, host)
++		if log.DebugEnabled() {
++			log.Debugln("[Sniffer] Sniff %s [%s]-->[%s] success, replace domain [%s]-->[%s]",
++				metadata.NetWork,
++				metadata.SourceDetail(),
++				metadata.RemoteAddress(),
++				metadata.Host, host)
++		}
+ 		metadata.Host = host
+ 		metadata.DstIP = netip.Addr{}
+ 	}
+@@ -230,7 +238,9 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
+ 		// The caller owns failure accounting and the connection lifetime. No
+ 		// initial data can be valid for a server-first protocol, so sniffing must
+ 		// not close the connection merely because this deadline expired.
+-		log.Debugln("[Sniffer] [%s] the data length not enough, error: %v", metadata.DstIP, err)
++		if log.DebugEnabled() {
++			log.Debugln("[Sniffer] [%s] the data length not enough, error: %v", metadata.DstIP, err)
++		}
+ 		return "", SnifferConfig{}, err
+ 	}
+ 
+@@ -251,7 +261,9 @@ func (sd *Dispatcher) sniffDomain(conn *N.BufferedConn, metadata *C.Metadata) (s
+ 		if err != nil {
+ 			// Initial data was received, so leave the connection open for the caller
+ 			// to continue relaying without a sniffed domain.
+-			log.Debugln("[Sniffer] [%s] the data length not enough, error: %v", metadata.DstIP, err)
++			if log.DebugEnabled() {
++				log.Debugln("[Sniffer] [%s] the data length not enough, error: %v", metadata.DstIP, err)
++			}
+ 			return "", SnifferConfig{}, err
+ 		}
+ 
 diff --git a/dns/client.go b/dns/client.go
 index 6362fe7eb9..f100833029 100644
 --- a/dns/client.go
@@ -234,6 +322,43 @@ index 6d37d4802b..a67982eab2 100644
  	defer log.UnSubscribe(sub)
  	buf := &bytes.Buffer{}
  
+diff --git a/listener/sing_tun/dns.go b/listener/sing_tun/dns.go
+index 3ae3981..78367b4 100644
+--- a/listener/sing_tun/dns.go
++++ b/listener/sing_tun/dns.go
+@@ -29,7 +29,9 @@ func (h *ListenerHandler) ShouldHijackDns(targetAddr netip.AddrPort) bool {
+ 
+ func (h *ListenerHandler) NewConnection(ctx context.Context, conn net.Conn, metadata M.Metadata) error {
+ 	if h.ShouldHijackDns(metadata.Destination.AddrPort()) {
+-		log.Debugln("[DNS] hijack tcp:%s", metadata.Destination.String())
++		if log.DebugEnabled() {
++			log.Debugln("[DNS] hijack tcp:%s", metadata.Destination.String())
++		}
+ 		return resolver.RelayDnsConn(ctx, conn, resolver.DefaultDnsReadTimeout)
+ 	}
+ 	return h.ListenerHandler.NewConnection(ctx, conn, metadata)
+@@ -37,7 +39,9 @@ func (h *ListenerHandler) NewConnection(ctx context.Context, conn net.Conn, meta
+ 
+ func (h *ListenerHandler) NewPacket(ctx context.Context, key netip.AddrPort, buffer *buf.Buffer, metadata M.Metadata, init func(natConn network.PacketConn) network.PacketWriter) {
+ 	if h.ShouldHijackDns(metadata.Destination.AddrPort()) {
+-		log.Debugln("[DNS] hijack udp:%s from %s", metadata.Destination.String(), metadata.Source.String())
++		if log.DebugEnabled() {
++			log.Debugln("[DNS] hijack udp:%s from %s", metadata.Destination.String(), metadata.Source.String())
++		}
+ 		writer := init(nil)
+ 		rwOptions := network.ReadWaitOptions{
+ 			FrontHeadroom: network.CalculateFrontHeadroom(writer),
+@@ -52,7 +56,9 @@ func (h *ListenerHandler) NewPacket(ctx context.Context, key netip.AddrPort, buf
+ 
+ func (h *ListenerHandler) NewPacketConnection(ctx context.Context, conn network.PacketConn, metadata M.Metadata) error {
+ 	if h.ShouldHijackDns(metadata.Destination.AddrPort()) {
+-		log.Debugln("[DNS] hijack udp:%s from %s", metadata.Destination.String(), metadata.Source.String())
++		if log.DebugEnabled() {
++			log.Debugln("[DNS] hijack udp:%s from %s", metadata.Destination.String(), metadata.Source.String())
++		}
+ 		defer func() { _ = conn.Close() }()
+ 		mutex := sync.Mutex{}
+ 		var writer network.PacketWriter = conn // a new interface to set nil in defer
 diff --git a/log/debug_bench_test.go b/log/debug_bench_test.go
 new file mode 100644
 index 0000000000..3ab2a8f440
@@ -655,3 +780,131 @@ index 854b7b874a..24861cf79e 100644
  }
  
  var SingLogger L.ContextLogger = singLogger{}
+diff --git a/tunnel/tunnel.go b/tunnel/tunnel.go
+index be8553e..42ac81a 100644
+--- a/tunnel/tunnel.go
++++ b/tunnel/tunnel.go
+@@ -340,9 +340,13 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
+ 				defer cancel()
+ 				ip, err := resolver.ResolveIP(ctx, metadata.Host)
+ 				if err != nil {
+-					log.Debugln("[DNS] resolve %s error: %s", metadata.Host, err.Error())
++					if log.DebugEnabled() {
++						log.Debugln("[DNS] resolve %s error: %s", metadata.Host, err.Error())
++					}
+ 				} else {
+-					log.Debugln("[DNS] %s --> %s", metadata.Host, ip.String())
++					if log.DebugEnabled() {
++						log.Debugln("[DNS] %s --> %s", metadata.Host, ip.String())
++					}
+ 					metadata.DstIP = ip
+ 				}
+ 				resolved = true
+@@ -355,7 +359,9 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
+ 					// normal check for process
+ 					uid, path, err := process.FindProcessName(metadata.NetWork.String(), metadata.SrcIP, int(metadata.SrcPort))
+ 					if err != nil {
+-						log.Debugln("[Process] find process error for %s: %v", metadata.String(), err)
++						if log.DebugEnabled() {
++							log.Debugln("[Process] find process error for %s: %v", metadata.String(), err)
++						}
+ 					} else {
+ 						metadata.Process = filepath.Base(path)
+ 						metadata.ProcessPath = path
+@@ -369,7 +375,9 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
+ 					// check package names
+ 					pkg, err := process.FindPackageName(metadata)
+ 					if err != nil {
+-						log.Debugln("[Process] find process error for %s: %v", metadata.String(), err)
++						if log.DebugEnabled() {
++							log.Debugln("[Process] find process error for %s: %v", metadata.String(), err)
++						}
+ 					} else {
+ 						metadata.Process = pkg
+ 					}
+@@ -433,7 +441,9 @@ func handleUDPConn(packet C.PacketAdapter) {
+ 
+ 	if err := preHandleMetadata(metadata.Clone()); err != nil { // precheck without modify metadata
+ 		packet.Drop()
+-		log.Debugln("[Metadata PreHandle] error: %s", err)
++		if log.DebugEnabled() {
++			log.Debugln("[Metadata PreHandle] error: %s", err)
++		}
+ 		return
+ 	}
+ 
+@@ -518,7 +528,9 @@ func handleTCPConn(connCtx C.ConnContext) {
+ 
+ 	preHandleFailed := false
+ 	if err := preHandleMetadata(metadata); err != nil {
+-		log.Debugln("[Metadata PreHandle] error: %s", err)
++		if log.DebugEnabled() {
++			log.Debugln("[Metadata PreHandle] error: %s", err)
++		}
+ 		preHandleFailed = true
+ 	}
+ 
+@@ -535,8 +547,10 @@ func handleTCPConn(connCtx C.ConnContext) {
+ 
+ 	// If both trials have failed, we can do nothing but give up
+ 	if preHandleFailed {
+-		log.Debugln("[Metadata PreHandle] failed to sniff a domain for connection %s --> %s, give up",
+-			metadata.SourceDetail(), metadata.RemoteAddress())
++		if log.DebugEnabled() {
++			log.Debugln("[Metadata PreHandle] failed to sniff a domain for connection %s --> %s, give up",
++				metadata.SourceDetail(), metadata.RemoteAddress())
++		}
+ 		return
+ 	}
+ 
+@@ -670,11 +684,15 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
+ 				// parse multi-layer nesting
+ 				for adapter := adapter; adapter != nil; adapter = adapter.Unwrap(metadata, false) {
+ 					if adapter.Type() == C.Pass {
+-						log.Debugln("%s match Pass rule", adapter.Name())
++						if log.DebugEnabled() {
++							log.Debugln("%s match Pass rule", adapter.Name())
++						}
+ 						continue GetRules
+ 					}
+ 					if adapter.Type() == C.Rematch {
+-						log.Debugln("%s match Rematch rule", adapter.Name())
++						if log.DebugEnabled() {
++							log.Debugln("%s match Rematch rule", adapter.Name())
++						}
+ 						rematchProxy = adapter
+ 						rematchRule = rule
+ 						break GetRules
+@@ -682,7 +700,9 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
+ 				}
+ 
+ 				if metadata.NetWork == C.UDP && !adapter.SupportUDP() {
+-					log.Debugln("%s UDP is not supported", adapter.Name())
++					if log.DebugEnabled() {
++						log.Debugln("%s UDP is not supported", adapter.Name())
++					}
+ 					continue
+ 				}
+ 
+@@ -703,7 +723,9 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
+ 				log.Warnln("[Rule] rematch proxy %s failed to update metadata: %s", rematchProxy.Name(), err)
+ 				return rematchProxy, rematchRule, nil
+ 			}
+-			log.Debugln("[Rule] rematch proxy %s update metadata to rematch-name=%q sub-rule=%q", rematchProxy.Name(), metadata.InName, metadata.SpecialRules)
++			if log.DebugEnabled() {
++				log.Debugln("[Rule] rematch proxy %s update metadata to rematch-name=%q sub-rule=%q", rematchProxy.Name(), metadata.InName, metadata.SpecialRules)
++			}
+ 			continue
+ 		}
+ 		return proxies["DIRECT"], nil, nil
+@@ -712,7 +734,9 @@ func match(metadata *C.Metadata, helper C.RuleMatchHelper) (C.Proxy, C.Rule, err
+ 
+ func getRules(metadata *C.Metadata) []C.Rule {
+ 	if sr, ok := subRules[metadata.SpecialRules]; ok {
+-		log.Debugln("[Rule] use %s rules", metadata.SpecialRules)
++		if log.DebugEnabled() {
++			log.Debugln("[Rule] use %s rules", metadata.SpecialRules)
++		}
+ 		return sr
+ 	} else {
+ 		log.Debugln("[Rule] use default rules")

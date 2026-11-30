@@ -1,0 +1,523 @@
+Add Firefox 156, 160, and 161 ClientHello profiles
+
+This patch targets MetaCubeX/utls v1.9.0-alpha.1 in this series.
+
+Use the same fresh ClientHello spec for these three IDs and set
+HelloFirefox_Auto to HelloFirefox_161. Compared with Firefox 148, the new
+spec drops ECDSA-CBC suites and FFDHE groups, adds an empty session_ticket
+and psk_dhe_ke, and sends a 240-byte GREASE ECH payload with a uniformly
+random 32-byte enc field.
+
+Checked locally against live ClientHello captures from Mozilla Firefox
+161.0 on Windows and compared with the Firefox 156 and 160 reference
+captures.
+
+Sources
+- Initial profile comparisons used Firefox 148 in bogdanfinn/tls-client and
+  bogdanfinn/utls.
+  https://github.com/bogdanfinn/tls-client/blob/fd661997e17babcff36984b3325d4760fdca7b4a/profiles/contributed_browser_profiles.go#L119
+  https://github.com/bogdanfinn/utls/blob/40d542347353c48720416399aaea024c97935f66/u_parrots.go#L1884
+- The implementation follows the Firefox 156 and 160 captures in Prizrak
+  uTLS and its change to the auto profile.
+  https://github.com/legiz-ru/prizrak-utls/commit/36e99b0b
+  https://github.com/legiz-ru/prizrak-utls/commit/f7b23591
+  https://github.com/legiz-ru/prizrak-utls/commit/29a80f96
+
+diff --git a/u_browser_profiles_test.go b/u_browser_profiles_test.go
+index f4a4df8..9e6d763 100644
+--- a/u_browser_profiles_test.go
++++ b/u_browser_profiles_test.go
+@@ -2,11 +2,14 @@ package tls
+ 
+ import (
+ 	"bytes"
++	"encoding/binary"
+ 	"encoding/json"
+ 	"io"
+ 	"net"
+ 	"reflect"
+ 	"testing"
++
++	"github.com/metacubex/utls/dicttls"
+ )
+ 
+ func buildTestClientHelloWithRand(t *testing.T, id ClientHelloID, randSource io.Reader) *UConn {
+@@ -381,3 +384,260 @@ func TestIOS26Profile(t *testing.T) {
+ 		t.Fatalf("iOS 26 invariant mismatch (group=%v share=%v zlib=%v oldTLS=%v)", hasHybridGroup, hasHybridShare, hasZlib, hasOldTLS)
+ 	}
+ }
++
++func TestFirefox161Profile(t *testing.T) {
++	if HelloFirefox_Auto != HelloFirefox_161 {
++		t.Fatalf("HelloFirefox_Auto = %s, want %s", HelloFirefox_Auto.Str(), HelloFirefox_161.Str())
++	}
++
++	spec161, err := UTLSIdToSpec(HelloFirefox_161)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, alias := range []ClientHelloID{HelloFirefox_156, HelloFirefox_160} {
++		aliasSpec, err := UTLSIdToSpec(alias)
++		if err != nil {
++			t.Fatal(err)
++		}
++		assertSpecMatchesExcept(t, aliasSpec, spec161, nil)
++	}
++
++	wantCiphers := []uint16{
++		TLS_AES_128_GCM_SHA256,
++		TLS_CHACHA20_POLY1305_SHA256,
++		TLS_AES_256_GCM_SHA384,
++		TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
++		TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
++		TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
++		TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
++		TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
++		TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
++		TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
++		TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
++		TLS_RSA_WITH_AES_128_GCM_SHA256,
++		TLS_RSA_WITH_AES_256_GCM_SHA384,
++		TLS_RSA_WITH_AES_128_CBC_SHA,
++		TLS_RSA_WITH_AES_256_CBC_SHA,
++	}
++	if !reflect.DeepEqual(spec161.CipherSuites, wantCiphers) {
++		t.Fatalf("cipher suites = %x, want %x", spec161.CipherSuites, wantCiphers)
++	}
++
++	wantOrder := []reflect.Type{
++		reflect.TypeOf((*SNIExtension)(nil)),
++		reflect.TypeOf((*ExtendedMasterSecretExtension)(nil)),
++		reflect.TypeOf((*RenegotiationInfoExtension)(nil)),
++		reflect.TypeOf((*SupportedCurvesExtension)(nil)),
++		reflect.TypeOf((*SupportedPointsExtension)(nil)),
++		reflect.TypeOf((*SessionTicketExtension)(nil)),
++		reflect.TypeOf((*ALPNExtension)(nil)),
++		reflect.TypeOf((*StatusRequestExtension)(nil)),
++		reflect.TypeOf((*FakeDelegatedCredentialsExtension)(nil)),
++		reflect.TypeOf((*SCTExtension)(nil)),
++		reflect.TypeOf((*KeyShareExtension)(nil)),
++		reflect.TypeOf((*SupportedVersionsExtension)(nil)),
++		reflect.TypeOf((*SignatureAlgorithmsExtension)(nil)),
++		reflect.TypeOf((*PSKKeyExchangeModesExtension)(nil)),
++		reflect.TypeOf((*FakeRecordSizeLimitExtension)(nil)),
++		reflect.TypeOf((*UtlsCompressCertExtension)(nil)),
++		reflect.TypeOf((*GREASEEncryptedClientHelloExtension)(nil)),
++	}
++	if len(spec161.Extensions) != len(wantOrder) {
++		t.Fatalf("extension count = %d, want %d", len(spec161.Extensions), len(wantOrder))
++	}
++	for i, ext := range spec161.Extensions {
++		if gotType := reflect.TypeOf(ext); gotType != wantOrder[i] {
++			t.Fatalf("ext[%d] = %v, want %v", i, gotType, wantOrder[i])
++		}
++	}
++
++	var encTopBits [2]bool
++	var sawAESGCM, sawChaCha bool
++	for i := 0; i < 64; i++ {
++		clientConn, serverConn := net.Pipe()
++		uconn := UClient(clientConn, &Config{
++			ServerName:             "example.com",
++			SessionTicketsDisabled: i%2 == 1,
++		}, HelloFirefox_161)
++		if err := uconn.BuildHandshakeState(); err != nil {
++			clientConn.Close()
++			serverConn.Close()
++			t.Fatalf("BuildHandshakeState[%d]: %v", i, err)
++		}
++
++		var echWire []byte
++		var keyShares *KeyShareExtension
++		var groups *SupportedCurvesExtension
++		var ticketLen = -1
++		for _, ext := range uconn.Extensions {
++			switch e := ext.(type) {
++			case *SupportedCurvesExtension:
++				groups = e
++			case *KeyShareExtension:
++				keyShares = e
++			case *SessionTicketExtension:
++				ticketLen = e.Len()
++			case *GREASEEncryptedClientHelloExtension:
++				buf := make([]byte, e.Len())
++				if n, err := e.Read(buf); err != io.EOF || n != len(buf) {
++					t.Fatalf("GREASE ECH Read = (%d, %v)", n, err)
++				}
++				echWire = buf
++			}
++		}
++		clientConn.Close()
++		serverConn.Close()
++
++		if groups == nil {
++			t.Fatal("missing SupportedCurvesExtension")
++		}
++		for _, g := range groups.Curves {
++			if g == FakeCurveFFDHE2048 || g == FakeCurveFFDHE3072 {
++				t.Fatalf("unexpected FFDHE group %#04x in Firefox 161", uint16(g))
++			}
++		}
++		if keyShares == nil || len(keyShares.KeyShares) != 3 {
++			t.Fatalf("unexpected key_share count")
++		}
++		hybrid := keyShares.KeyShares[0].Data
++		x25519 := keyShares.KeyShares[1].Data
++		if len(hybrid) < 32 || len(x25519) != 32 || !bytes.Equal(x25519, hybrid[len(hybrid)-32:]) {
++			t.Fatal("Firefox 161 X25519 share must reuse the hybrid X25519 public key")
++		}
++		if ticketLen != 4 {
++			t.Fatalf("empty session_ticket wire len = %d, want 4", ticketLen)
++		}
++		if len(echWire) != 286 {
++			t.Fatalf("GREASE ECH wire len = %d, want 286", len(echWire))
++		}
++		aead := binary.BigEndian.Uint16(echWire[7:9])
++		if aead == dicttls.AEAD_AES_128_GCM {
++			sawAESGCM = true
++		} else if aead == dicttls.AEAD_CHACHA20_POLY1305 {
++			sawChaCha = true
++		} else {
++			t.Fatalf("unexpected GREASE ECH AEAD %#04x", aead)
++		}
++		encLen := int(binary.BigEndian.Uint16(echWire[10:12]))
++		if encLen != 32 {
++			t.Fatalf("GREASE ECH enc len = %d, want 32", encLen)
++		}
++		encTopBits[echWire[12+encLen-1]>>7] = true
++		payloadLen := int(binary.BigEndian.Uint16(echWire[12+encLen : 14+encLen]))
++		if payloadLen != 240 {
++			t.Fatalf("GREASE ECH payload len = %d, want 240", payloadLen)
++		}
++
++		if i == 0 {
++			raw := uconn.HandshakeState.Hello.Raw
++			record := make([]byte, 5+len(raw))
++			record[0] = byte(recordTypeHandshake)
++			record[1] = byte(VersionTLS10 >> 8)
++			record[2] = byte(VersionTLS10 & 0xff)
++			record[3] = byte(len(raw) >> 8)
++			record[4] = byte(len(raw))
++			copy(record[5:], raw)
++			if _, err := (&Fingerprinter{}).FingerprintClientHello(record); err != nil {
++				t.Fatalf("Fingerprinter failed on HelloFirefox_161: %v", err)
++			}
++		}
++	}
++	if !encTopBits[0] || !encTopBits[1] {
++		t.Fatalf("GREASE ECH enc top bits = %v, want uniform random bytes (both 0 and 1)", encTopBits)
++	}
++	if !sawAESGCM || !sawChaCha {
++		t.Fatalf("GREASE ECH AEAD diversity failed: aes=%v chacha=%v", sawAESGCM, sawChaCha)
++	}
++
++	cloned := spec161.clone()
++	for _, ext := range cloned.Extensions {
++		if ech, ok := ext.(*GREASEEncryptedClientHelloExtension); ok {
++			if !ech.UniformEncapsulatedKey {
++				t.Fatal("clone lost UniformEncapsulatedKey")
++			}
++		}
++	}
++}
++
++func TestFirefox161HandshakesAndSessionCache(t *testing.T) {
++	for _, curve := range []CurveID{X25519MLKEM768, X25519, CurveP256} {
++		serverConfig := testConfig.Clone()
++		serverConfig.CurvePreferences = []CurveID{curve}
++		clientConfig := testConfig.Clone()
++		clientConfig.ServerName = "example.com"
++		clientConfig.InsecureSkipVerify = true
++
++		clientConn, serverConn := localPipe(t)
++		server := Server(serverConn, serverConfig)
++		client := UClient(clientConn, clientConfig, HelloFirefox_161)
++
++		serverErr := make(chan error, 1)
++		go func() { serverErr <- server.Handshake() }()
++		if err := client.Handshake(); err != nil {
++			client.Close()
++			server.Close()
++			t.Fatalf("curve %v client handshake: %v", curve, err)
++		}
++		if err := <-serverErr; err != nil {
++			client.Close()
++			server.Close()
++			t.Fatalf("curve %v server handshake: %v", curve, err)
++		}
++		if client.curveID != curve {
++			t.Fatalf("negotiated %v, want %v", client.curveID, curve)
++		}
++		if client.didHRR {
++			t.Fatalf("curve %v triggered unexpected HelloRetryRequest", curve)
++		}
++		client.Close()
++		server.Close()
++	}
++
++	cache := NewLRUClientSessionCache(1)
++	serverConfig := testConfig.Clone()
++	serverConfig.MinVersion = VersionTLS13
++	for i := 0; i < 2; i++ {
++		clientConfig := testConfig.Clone()
++		clientConfig.ServerName = "example.com"
++		clientConfig.InsecureSkipVerify = true
++		clientConfig.ClientSessionCache = cache
++
++		clientConn, serverConn := localPipe(t)
++		server := Server(serverConn, serverConfig)
++		client := UClient(clientConn, clientConfig, HelloFirefox_161)
++		serverErr := make(chan error, 1)
++		go func() {
++			if err := server.Handshake(); err != nil {
++				serverErr <- err
++				return
++			}
++			_, err := server.Write([]byte{0})
++			serverErr <- err
++		}()
++		if err := client.Handshake(); err != nil {
++			client.Close()
++			server.Close()
++			t.Fatalf("conn %d handshake: %v", i, err)
++		}
++		if _, err := client.Read(make([]byte, 1)); err != nil {
++			client.Close()
++			server.Close()
++			t.Fatalf("conn %d read: %v", i, err)
++		}
++		if err := <-serverErr; err != nil {
++			client.Close()
++			server.Close()
++			t.Fatalf("conn %d server: %v", i, err)
++		}
++		for _, ext := range client.Extensions {
++			if _, ok := ext.(PreSharedKeyExtension); ok {
++				t.Fatalf("conn %d offered pre_shared_key", i)
++			}
++		}
++		if client.ConnectionState().DidResume {
++			t.Fatalf("conn %d unexpectedly resumed", i)
++		}
++		client.Close()
++		server.Close()
++	}
++}
+diff --git a/u_common.go b/u_common.go
+index 2cf78a0..8acd2f1 100644
+--- a/u_common.go
++++ b/u_common.go
+@@ -603,7 +603,7 @@ var (
+ 	HelloRandomizedNoALPN = ClientHelloID{helloRandomizedNoALPN, helloAutoVers, nil, nil}
+ 
+ 	// The rest will will parrot given browser.
+-	HelloFirefox_Auto = HelloFirefox_148
++	HelloFirefox_Auto = HelloFirefox_161
+ 	HelloFirefox_55   = ClientHelloID{helloFirefox, "55", nil, nil}
+ 	HelloFirefox_56   = ClientHelloID{helloFirefox, "56", nil, nil}
+ 	HelloFirefox_63   = ClientHelloID{helloFirefox, "63", nil, nil}
+@@ -613,6 +613,10 @@ var (
+ 	HelloFirefox_105  = ClientHelloID{helloFirefox, "105", nil, nil}
+ 	HelloFirefox_120  = ClientHelloID{helloFirefox, "120", nil, nil}
+ 	HelloFirefox_148  = ClientHelloID{helloFirefox, "148", nil, nil}
++	HelloFirefox_156  = ClientHelloID{helloFirefox, "156", nil, nil}
++	HelloFirefox_160  = ClientHelloID{helloFirefox, "160", nil, nil}
++	// Firefox 156/160/161 share the same fresh ClientHello layout (verified against Firefox 161.0 on Windows).
++	HelloFirefox_161 = ClientHelloID{helloFirefox, "161", nil, nil}
+ 
+ 	HelloChrome_Auto        = HelloChrome_158
+ 	HelloChrome_58          = ClientHelloID{helloChrome, "58", nil, nil}
+diff --git a/u_ech.go b/u_ech.go
+index 325cd41..06bdc5f 100644
+--- a/u_ech.go
++++ b/u_ech.go
+@@ -52,6 +52,10 @@ type GREASEEncryptedClientHelloExtension struct {
+ 	CandidatePayloadLens  []uint16 // Pre-encryption. If 0, will pick 128(+16=144)
+ 	payload               []byte   // payload should be calculated ONCE and stored here, HRR will reuse this
+ 
++	// UniformEncapsulatedKey makes an empty EncapsulatedKey uniformly random
++	// bytes (as NSS / Firefox sends) instead of an encoded X25519 public key.
++	UniformEncapsulatedKey bool
++
+ 	initOnce sync.Once
+ 
+ 	UnimplementedECHExtension
+@@ -108,6 +112,14 @@ func (g *GREASEEncryptedClientHelloExtension) init() error {
+ 			// aead = hpke.AEAD(g.cipherSuite.AeadId)
+ 		}
+ 
++		if len(g.EncapsulatedKey) == 0 && g.UniformEncapsulatedKey {
++			g.EncapsulatedKey = make([]byte, 32) // Nenc of DHKEM(X25519, HKDF-SHA256)
++			if _, err := rand.Read(g.EncapsulatedKey); err != nil {
++				initErr = fmt.Errorf("tls: grease ech: failed to generate encapsulated key: %w", err)
++				return
++			}
++		}
++
+ 		if len(g.EncapsulatedKey) == 0 {
+ 			// kem := uint16(defaultHpkeKem)
+ 
+diff --git a/u_parrots.go b/u_parrots.go
+index 0b463ef..b7128b0 100644
+--- a/u_parrots.go
++++ b/u_parrots.go
+@@ -1679,6 +1679,136 @@ func utlsIdToSpec(id ClientHelloID) (ClientHelloSpec, error) {
+ 				},
+ 			},
+ 		}, nil
++	case HelloFirefox_156, HelloFirefox_160, HelloFirefox_161:
++		// Firefox 156/160/161 fresh ClientHello layout: 148 without ECDSA-CBC
++		// suites or FFDHE groups, with empty session_ticket,
++		// psk_key_exchange_modes (psk_dhe_ke), a 240-byte GREASE ECH payload,
++		// and uniformly random GREASE ECH enc bytes.
++		return ClientHelloSpec{
++			TLSVersMin: VersionTLS12,
++			TLSVersMax: VersionTLS13,
++			CipherSuites: []uint16{
++				TLS_AES_128_GCM_SHA256,
++				TLS_CHACHA20_POLY1305_SHA256,
++				TLS_AES_256_GCM_SHA384,
++				TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
++				TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
++				TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305,
++				TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305,
++				TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
++				TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
++				TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA,
++				TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA,
++				TLS_RSA_WITH_AES_128_GCM_SHA256,
++				TLS_RSA_WITH_AES_256_GCM_SHA384,
++				TLS_RSA_WITH_AES_128_CBC_SHA,
++				TLS_RSA_WITH_AES_256_CBC_SHA,
++			},
++			CompressionMethods: []uint8{
++				0x0, // no compression
++			},
++			Extensions: []TLSExtension{
++				&SNIExtension{},
++				&ExtendedMasterSecretExtension{},
++				&RenegotiationInfoExtension{
++					Renegotiation: RenegotiateOnceAsClient,
++				},
++				&SupportedCurvesExtension{
++					Curves: []CurveID{
++						X25519MLKEM768,
++						X25519,
++						CurveP256,
++						CurveP384,
++						CurveP521,
++					},
++				},
++				&SupportedPointsExtension{
++					SupportedPoints: []uint8{
++						0x0, // uncompressed
++					},
++				},
++				&SessionTicketExtension{},
++				&ALPNExtension{
++					AlpnProtocols: []string{
++						"h2",
++						"http/1.1",
++					},
++				},
++				&StatusRequestExtension{},
++				&FakeDelegatedCredentialsExtension{
++					SupportedSignatureAlgorithms: []SignatureScheme{
++						ECDSAWithP256AndSHA256,
++						ECDSAWithP384AndSHA384,
++						ECDSAWithP521AndSHA512,
++						ECDSAWithSHA1,
++					},
++				},
++				&SCTExtension{},
++				&KeyShareExtension{
++					KeyShares: append(
++						ReuseHybridAndClassicalKeyShares(
++							KeyShare{
++								Group: X25519MLKEM768,
++							},
++							KeyShare{
++								Group: X25519,
++							},
++						),
++						KeyShare{
++							Group: CurveP256,
++						},
++					),
++				},
++				&SupportedVersionsExtension{
++					Versions: []uint16{
++						VersionTLS13,
++						VersionTLS12,
++					},
++				},
++				&SignatureAlgorithmsExtension{
++					SupportedSignatureAlgorithms: []SignatureScheme{
++						ECDSAWithP256AndSHA256,
++						ECDSAWithP384AndSHA384,
++						ECDSAWithP521AndSHA512,
++						PSSWithSHA256,
++						PSSWithSHA384,
++						PSSWithSHA512,
++						PKCS1WithSHA256,
++						PKCS1WithSHA384,
++						PKCS1WithSHA512,
++						ECDSAWithSHA1,
++						PKCS1WithSHA1,
++					},
++				},
++				&PSKKeyExchangeModesExtension{
++					Modes: []uint8{
++						PskModeDHE,
++					},
++				},
++				&FakeRecordSizeLimitExtension{
++					Limit: 0x4001,
++				},
++				&UtlsCompressCertExtension{[]CertCompressionAlgo{
++					CertCompressionZlib,
++					CertCompressionBrotli,
++					CertCompressionZstd,
++				}},
++				&GREASEEncryptedClientHelloExtension{
++					CandidateCipherSuites: []HPKESymmetricCipherSuite{
++						{
++							KdfId:  dicttls.HKDF_SHA256,
++							AeadId: dicttls.AEAD_AES_128_GCM,
++						},
++						{
++							KdfId:  dicttls.HKDF_SHA256,
++							AeadId: dicttls.AEAD_CHACHA20_POLY1305,
++						},
++					},
++					CandidatePayloadLens:   []uint16{224}, // +16: 240
++					UniformEncapsulatedKey: true,
++				},
++			},
++		}, nil
+ 	case HelloIOS_11_1:
+ 		return ClientHelloSpec{
+ 			TLSVersMax: VersionTLS12,
+diff --git a/u_parrots_test.go b/u_parrots_test.go
+index 0e19e3c..73b8bcf 100644
+--- a/u_parrots_test.go
++++ b/u_parrots_test.go
+@@ -57,6 +57,9 @@ func newTestUConnWithIncrementingRand() *UConn {
+ func fingerprintsWithHybridClassicalKeyShareReuse() []ClientHelloID {
+ 	return []ClientHelloID{
+ 		HelloFirefox_148,
++		HelloFirefox_156,
++		HelloFirefox_160,
++		HelloFirefox_161,
+ 	}
+ }
+ 
+@@ -290,7 +293,7 @@ func TestApplyPresetDoesNotMutateOriginalSpec(t *testing.T) {
+ func TestSecondaryKeyShareSelectedByServer(t *testing.T) {
+ 	// Firefox fingerprints send key shares for X25519 and then P-256; keep
+ 	// private keys for all classical shares so P-256 selection succeeds.
+-	for _, helloID := range []ClientHelloID{HelloFirefox_105, HelloFirefox_120, HelloFirefox_148} {
++	for _, helloID := range []ClientHelloID{HelloFirefox_105, HelloFirefox_120, HelloFirefox_148, HelloFirefox_156, HelloFirefox_160, HelloFirefox_161} {
+ 		t.Run(helloID.Str(), func(t *testing.T) {
+ 			serverConfig := testConfig.Clone()
+ 			serverConfig.CurvePreferences = []CurveID{CurveP256}

@@ -1,17 +1,9 @@
-Advertise Xray 26.11.9 in the REALITY authentication header for minVer testing.
+Advertise Xray 26.11.9 for REALITY minVer checks
 
-The old hardcoded 1.8.2 can fail server-side minVer checks. Use the version bytes
-from Xray v26.11.9 to test that gate. This changes only the advertised version;
-it does not make mihomo feature-equivalent to that Xray release.
-
-In particular, this client's REALITY verifier still uses Ed25519/HMAC-SHA512
-and does not implement Xray's optional ML-DSA-65 certificate verification
-(mldsa65Verify). Passing minVer does not add that post-quantum authentication
-or establish full compatibility with configurations that require it. Actual
-server requirements and connection behavior must be checked separately.
+Replace the hardcoded 1.8.2 version bytes in the REALITY authentication
+header with the version bytes from Xray 26.11.9.
 
 Reference: https://github.com/XTLS/Xray-core/blob/v26.11.9/core/core.go
-ML-DSA-65: https://github.com/XTLS/Xray-docs-next/blob/main/docs/en/config/transports/reality.md
 
 diff --git a/component/tls/reality.go b/component/tls/reality.go
 --- a/component/tls/reality.go

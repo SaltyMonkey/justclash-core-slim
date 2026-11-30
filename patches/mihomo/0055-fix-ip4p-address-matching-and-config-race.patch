@@ -1,0 +1,151 @@
+Validate IP4P addresses and synchronize the enable flag.
+
+Require an IPv6 address and match only the 2001::/80 IP4P prefix instead of
+indexing 4-byte IPv4 addresses such as 32.1.0.0 out of bounds or rewriting
+Teredo addresses in 2001::/32. Guard ip4PEnable access with atomic.Bool.
+
+Related: https://github.com/getmikan/Citrus/pull/167
+
+diff --git a/component/resolver/ip4p.go b/component/resolver/ip4p.go
+index e910929..3cdc771 100644
+--- a/component/resolver/ip4p.go
++++ b/component/resolver/ip4p.go
+@@ -4,33 +4,35 @@ import (
+ 	"net"
+ 	"net/netip"
+ 	"strconv"
++	"sync/atomic"
+ 
+ 	"github.com/metacubex/mihomo/log"
+ )
+ 
+-var (
+-	ip4PEnable bool
+-)
++var ip4PEnable atomic.Bool
+ 
+ func GetIP4PEnable() bool {
+-	return ip4PEnable
++	return ip4PEnable.Load()
+ }
+ 
+ func SetIP4PEnable(enableIP4PConvert bool) {
+-	ip4PEnable = enableIP4PConvert
++	ip4PEnable.Store(enableIP4PConvert)
+ }
+ 
+ // kanged from https://github.com/heiher/frp/blob/ip4p/client/ip4p.go
+ 
+ func LookupIP4P(addr netip.Addr, port string) (netip.Addr, string) {
+-	if ip4PEnable {
+-		ip := addr.AsSlice()
++	if ip4PEnable.Load() && addr.Is6() {
++		ip := addr.As16()
+ 		if ip[0] == 0x20 && ip[1] == 0x01 &&
+-			ip[2] == 0x00 && ip[3] == 0x00 {
+-			addr = netip.AddrFrom4([4]byte{ip[12], ip[13], ip[14], ip[15]})
+-			port = strconv.Itoa(int(ip[10])<<8 + int(ip[11]))
+-			log.Debugln("Convert IP4P address %s to %s", ip, net.JoinHostPort(addr.String(), port))
+-			return addr, port
++			ip[2] == 0x00 && ip[3] == 0x00 &&
++			ip[4] == 0x00 && ip[5] == 0x00 &&
++			ip[6] == 0x00 && ip[7] == 0x00 &&
++			ip[8] == 0x00 && ip[9] == 0x00 {
++			converted := netip.AddrFrom4([4]byte{ip[12], ip[13], ip[14], ip[15]})
++			convertedPort := strconv.Itoa(int(ip[10])<<8 + int(ip[11]))
++			log.Debugln("Convert IP4P address %s to %s", addr.String(), net.JoinHostPort(converted.String(), convertedPort))
++			return converted, convertedPort
+ 		}
+ 	}
+ 	return addr, port
+diff --git a/component/resolver/ip4p_test.go b/component/resolver/ip4p_test.go
+new file mode 100644
+index 0000000..f6d2cf4
+--- /dev/null
++++ b/component/resolver/ip4p_test.go
+@@ -0,0 +1,85 @@
++package resolver
++
++import (
++	"net/netip"
++	"testing"
++)
++
++func TestLookupIP4PValidation(t *testing.T) {
++	prev := GetIP4PEnable()
++	SetIP4PEnable(true)
++	defer SetIP4PEnable(prev)
++
++	cases := []struct {
++		name     string
++		addr     netip.Addr
++		port     string
++		wantAddr netip.Addr
++		wantPort string
++	}{
++		{
++			name:     "valid ip4p",
++			addr:     netip.MustParseAddr("2001::1bb:102:304"),
++			port:     "80",
++			wantAddr: netip.MustParseAddr("1.2.3.4"),
++			wantPort: "443",
++		},
++		{
++			name:     "valid ip4p port zero",
++			addr:     netip.MustParseAddr("2001::c0a8:101"),
++			port:     "53",
++			wantAddr: netip.MustParseAddr("192.168.1.1"),
++			wantPort: "0",
++		},
++		{
++			name:     "ipv4 32.1.0.0 must not panic",
++			addr:     netip.MustParseAddr("32.1.0.0"),
++			port:     "8080",
++			wantAddr: netip.MustParseAddr("32.1.0.0"),
++			wantPort: "8080",
++		},
++		{
++			name:     "ipv4-mapped ipv6 untouched",
++			addr:     netip.MustParseAddr("::ffff:32.1.0.0"),
++			port:     "8080",
++			wantAddr: netip.MustParseAddr("::ffff:32.1.0.0"),
++			wantPort: "8080",
++		},
++		{
++			name:     "teredo address untouched",
++			addr:     netip.MustParseAddr("2001:0:4136:e378:8000:63bf:3fff:fdd2"),
++			port:     "443",
++			wantAddr: netip.MustParseAddr("2001:0:4136:e378:8000:63bf:3fff:fdd2"),
++			wantPort: "443",
++		},
++		{
++			name:     "non-zero bits 64-79 untouched",
++			addr:     netip.MustParseAddr("2001:0:0:0:1:1bb:102:304"),
++			port:     "80",
++			wantAddr: netip.MustParseAddr("2001:0:0:0:1:1bb:102:304"),
++			wantPort: "80",
++		},
++		{
++			name:     "invalid addr must not panic",
++			addr:     netip.Addr{},
++			port:     "80",
++			wantAddr: netip.Addr{},
++			wantPort: "80",
++		},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			gotAddr, gotPort := LookupIP4P(tc.addr, tc.port)
++			if gotAddr != tc.wantAddr || gotPort != tc.wantPort {
++				t.Fatalf("LookupIP4P(%v, %q) = (%v, %q), want (%v, %q)", tc.addr, tc.port, gotAddr, gotPort, tc.wantAddr, tc.wantPort)
++			}
++		})
++	}
++
++	SetIP4PEnable(false)
++	unchangedAddr, unchangedPort := LookupIP4P(netip.MustParseAddr("2001::1bb:102:304"), "80")
++	if unchangedAddr != netip.MustParseAddr("2001::1bb:102:304") || unchangedPort != "80" {
++		t.Fatalf("disabled LookupIP4P modified input: (%v, %q)", unchangedAddr, unchangedPort)
++	}
++}

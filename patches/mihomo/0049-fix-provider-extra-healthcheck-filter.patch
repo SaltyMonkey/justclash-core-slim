@@ -1,0 +1,292 @@
+Merge provider health-check filters by test URL.
+
+Combine filter expressions from repeated registrations for the same URL
+and keep the expected status from the first registration. Any
+registration with an empty filter makes that URL check all proxies,
+regardless of registration order.
+
+Compile each pattern separately and match if any valid pattern matches.
+Log and skip invalid expressions. A nonempty filter list with no valid
+patterns matches no proxies.
+
+When a group uses the provider's default test URL, adopt the group's
+interval if the provider has none. Use the existing default check for
+that URL.
+
+diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
+index 252d4b4..b8bc486 100644
+--- a/adapter/provider/healthcheck.go
++++ b/adapter/provider/healthcheck.go
+@@ -24,6 +24,7 @@ type HealthCheckOption struct {
+ type extraOption struct {
+ 	expectedStatus utils.IntRanges[uint16]
+ 	filters        map[string]struct{}
++	allProxies     bool
+ }
+ 
+ type HealthCheck struct {
+@@ -67,7 +68,7 @@ func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
+ 
+ func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
+ 	url = strings.TrimSpace(url)
+-	if len(url) == 0 || url == hc.url {
++	if len(url) == 0 {
+ 		log.Debugln("ignore invalid health check url: %s", url)
+ 		return
+ 	}
+@@ -80,15 +81,20 @@ func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.
+ 		hc.interval = time.Duration(interval) * time.Second
+ 	}
+ 
++	if url == hc.url {
++		log.Debugln("ignore invalid health check url: %s", url)
++		return
++	}
++
+ 	if hc.extra == nil {
+ 		hc.extra = make(map[string]*extraOption)
+ 	}
+ 
+-	// prioritize the use of previously registered configurations, especially those from provider
+-	if _, ok := hc.extra[url]; ok {
+-		// provider default health check does not set filter
+-		if url != hc.url && len(filter) != 0 {
+-			splitAndAddFiltersToExtra(filter, hc.extra[url])
++	if existing, ok := hc.extra[url]; ok {
++		// Keep previously registered expectedStatus, while widening filters if any caller needs all proxies.
++		if !existing.allProxies && !splitAndAddFiltersToExtra(filter, existing) {
++			existing.allProxies = true
++			existing.filters = nil
+ 		}
+ 
+ 		log.Debugln("health check url: %s exists", url)
+@@ -96,20 +102,53 @@ func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.
+ 	}
+ 
+ 	option := &extraOption{filters: map[string]struct{}{}, expectedStatus: expectedStatus}
+-	splitAndAddFiltersToExtra(filter, option)
++	if !splitAndAddFiltersToExtra(filter, option) {
++		option.allProxies = true
++		option.filters = nil
++	}
+ 	hc.extra[url] = option
+ }
+ 
+-func splitAndAddFiltersToExtra(filter string, option *extraOption) {
++func splitAndAddFiltersToExtra(filter string, option *extraOption) bool {
++	added := false
+ 	filter = strings.TrimSpace(filter)
+ 	if len(filter) != 0 {
+ 		for _, regex := range strings.Split(filter, "`") {
+ 			regex = strings.TrimSpace(regex)
+ 			if len(regex) != 0 {
+ 				option.filters[regex] = struct{}{}
++				added = true
+ 			}
+ 		}
+ 	}
++	return added
++}
++
++type extraFilters []*regexp2.Regexp
++
++func compileExtraFilters(option *extraOption) extraFilters {
++	if option == nil || option.allProxies || len(option.filters) == 0 {
++		return nil
++	}
++	filters := make(extraFilters, 0, len(option.filters))
++	for pattern := range option.filters {
++		re, err := regexp2.Compile(pattern, regexp2.None)
++		if err != nil {
++			log.Warnln("ignore invalid health check filter regexp: %v", err)
++			continue
++		}
++		filters = append(filters, re)
++	}
++	return filters
++}
++
++func (filters extraFilters) matches(name string) bool {
++	for _, re := range filters {
++		if match, _ := re.MatchString(name); match {
++			return true
++		}
++	}
++	return false
+ }
+ 
+ func (hc *HealthCheck) auto() bool {
+@@ -165,26 +204,18 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+ 		return
+ 	}
+ 
+-	var filterReg *regexp2.Regexp
++	var filters extraFilters
+ 	var expectedStatus utils.IntRanges[uint16]
+ 	if option != nil {
+ 		expectedStatus = option.expectedStatus
+-		if len(option.filters) != 0 {
+-			filters := make([]string, 0, len(option.filters))
+-			for filter := range option.filters {
+-				filters = append(filters, filter)
+-			}
+-
+-			filterReg = regexp2.MustCompile(strings.Join(filters, "|"), regexp2.None)
+-		}
++		filters = compileExtraFilters(option)
+ 	}
+ 
+ 	for _, proxy := range hc.proxies {
+ 		// skip proxies that do not require health check
+-		if filterReg != nil {
+-			if match, _ := filterReg.MatchString(proxy.Name()); !match {
+-				continue
+-			}
++		// nil means unrestricted; an invalid-only filter list matches no proxies.
++		if filters != nil && !filters.matches(proxy.Name()) {
++			continue
+ 		}
+ 
+ 		p := proxy
+diff --git a/adapter/provider/healthcheck_extra_filter_test.go b/adapter/provider/healthcheck_extra_filter_test.go
+new file mode 100644
+index 0000000..2f51eed
+--- /dev/null
++++ b/adapter/provider/healthcheck_extra_filter_test.go
+@@ -0,0 +1,136 @@
++package provider
++
++import (
++	"context"
++	"errors"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++func recordCheckedProxies(names []string, register func(*HealthCheck)) map[string]int {
++	var mu sync.Mutex
++	dialed := make(map[string]int, len(names))
++	proxies := make([]C.Proxy, 0, len(names))
++	for _, name := range names {
++		nodeName := name
++		proxies = append(proxies, adapter.NewProxy(&probeTestAdapter{
++			name: nodeName,
++			onDial: func(context.Context) (C.Conn, error) {
++				mu.Lock()
++				dialed[nodeName]++
++				mu.Unlock()
++				return nil, errors.New("probe")
++			},
++		}))
++	}
++
++	hc := NewHealthCheck(proxies, "", 5000, 0, true, nil)
++	defer hc.close()
++	register(hc)
++	hc.check()
++	return dialed
++}
++
++func TestHealthCheckExtraFilterWidenedToAllProxies(t *testing.T) {
++	withFakeHealthCheckController(t, time.Unix(1_700_000_000, 0), healthCheckGlobalConcurrency)
++
++	names := []string{"DE-1", "US-1", "JP-1"}
++	extraURL := "http://extra-wide.invalid/generate_204"
++
++	cases := []struct {
++		name    string
++		filters []string
++	}{
++		{name: "narrow-then-empty", filters: []string{"DE", ""}},
++		{name: "empty-then-narrow", filters: []string{"", "DE"}},
++		{name: "narrow-then-blank-backticks", filters: []string{"JP", " `  "}},
++	}
++
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			dialed := recordCheckedProxies(names, func(hc *HealthCheck) {
++				for _, f := range tc.filters {
++					hc.registerHealthCheckTask(extraURL, nil, f, 60)
++				}
++			})
++
++			for _, name := range names {
++				if dialed[name] != 1 {
++					t.Fatalf("proxy %s dialed %d times, want 1 (all dialed: %v)", name, dialed[name], dialed)
++				}
++			}
++		})
++	}
++}
++
++func TestHealthCheckExtraFilterMergesAndIsolatesPatterns(t *testing.T) {
++	withFakeHealthCheckController(t, time.Unix(1_700_000_000, 0), healthCheckGlobalConcurrency)
++
++	names := []string{"DE-1", "de-2", "JP-1", "jp-2", "US-1"}
++	extraURL := "http://extra-merge.invalid/generate_204"
++
++	dialed := recordCheckedProxies(names, func(hc *HealthCheck) {
++		hc.registerHealthCheckTask(extraURL, nil, "(?i)de", 60)
++		hc.registerHealthCheckTask(extraURL, nil, "JP", 60)
++	})
++
++	for _, want := range []string{"DE-1", "de-2", "JP-1"} {
++		if dialed[want] != 1 {
++			t.Fatalf("expected %s to be probed once, got %d (dialed=%v)", want, dialed[want], dialed)
++		}
++	}
++	for _, skip := range []string{"jp-2", "US-1"} {
++		if dialed[skip] != 0 {
++			t.Fatalf("expected %s not to match isolated filters, got %d (dialed=%v)", skip, dialed[skip], dialed)
++		}
++	}
++}
++
++func TestHealthCheckExtraIntervalOnMatchingDefaultURL(t *testing.T) {
++	defaultURL := "http://default.invalid/generate_204"
++
++	hcDisabled := NewHealthCheck(nil, defaultURL, 5000, 0, true, nil)
++	defer hcDisabled.close()
++	hcDisabled.registerHealthCheckTask(defaultURL, nil, "DE", 120)
++	if !hcDisabled.auto() || hcDisabled.interval != 120*time.Second {
++		t.Fatalf("hcDisabled auto=%v interval=%v, want true and 120s", hcDisabled.auto(), hcDisabled.interval)
++	}
++	if len(hcDisabled.extra) != 0 {
++		t.Fatalf("matching default URL unexpectedly added to extra: %d", len(hcDisabled.extra))
++	}
++
++	hcExplicit := NewHealthCheck(nil, defaultURL, 5000, 180, true, nil)
++	defer hcExplicit.close()
++	hcExplicit.registerHealthCheckTask("http://custom.invalid/generate_204", nil, "JP", 60)
++	if hcExplicit.interval != 180*time.Second {
++		t.Fatalf("explicit provider interval overwritten: got %v, want 180s", hcExplicit.interval)
++	}
++}
++
++func TestHealthCheckExtraFilterCommentsAndInvalidPatterns(t *testing.T) {
++	withFakeHealthCheckController(t, time.Now(), healthCheckGlobalConcurrency)
++	for _, tc := range []struct {
++		name     string
++		patterns []string
++		wantUS   int
++	}{
++		{"extended-comment", []string{"(?x)^US # selected region"}, 1},
++		{"mixed", []string{"(", "(?x)^US # selected region"}, 1},
++		{"invalid-only", []string{"("}, 0},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			got := recordCheckedProxies([]string{"US", "DE"}, func(hc *HealthCheck) {
++				for _, filter := range tc.patterns {
++					hc.registerHealthCheckTask("http://fixture/", nil, filter, 60)
++				}
++			})
++			if got["US"] != tc.wantUS || got["DE"] != 0 {
++				t.Fatalf("unexpected probe counts: %v", got)
++			}
++		})
++	}
++}

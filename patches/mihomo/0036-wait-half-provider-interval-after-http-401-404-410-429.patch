@@ -1,4 +1,4 @@
-Wait half the provider interval after HTTP 404, 410 or 429.
+Delay provider retries for half the interval after HTTP 401, 404, 410, or 429.
 
 For these responses, reset the fast retry counter and set a local
 deadline from half the configured interval, rounded up to whole seconds.
@@ -145,7 +145,7 @@ index 0000000..028341d
 +)
 +
 +func TestProviderHalfIntervalRetryPolicy(t *testing.T) {
-+	statuses := []int{http.StatusNotFound, http.StatusGone, http.StatusTooManyRequests}
++	statuses := []int{http.StatusUnauthorized, http.StatusNotFound, http.StatusGone, http.StatusTooManyRequests}
 +	for _, status := range statuses {
 +		t.Run(http.StatusText(status), func(t *testing.T) {
 +			for _, tc := range []struct {
@@ -251,7 +251,7 @@ index 86fb394..289a3bc 100644
  			return nil, oldHash, nil
  		}
 +		switch resp.StatusCode {
-+		case http.StatusNotFound, http.StatusGone, http.StatusTooManyRequests:
++		case http.StatusUnauthorized, http.StatusNotFound, http.StatusGone, http.StatusTooManyRequests:
 +			return nil, hash, intervalStatusError(resp.Status)
 +		}
  		err = errors.New(resp.Status)

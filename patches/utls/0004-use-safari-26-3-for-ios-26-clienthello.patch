@@ -1,0 +1,107 @@
+Use the Safari 26.3 ClientHello for iOS 26
+
+This patch targets MetaCubeX/utls v1.9.0-alpha.1 in this series.
+
+Set HelloIOS_Auto to HelloIOS_26 and reuse the existing HelloSafari_26_3
+preset. The test checks that these IDs resolve to the same TLS spec.
+
+Profile references
+- The initial comparison used bogdanfinn/tls-client Safari_IOS_26_0 and
+  bogdanfinn/utls HelloSafari_26_3.
+  https://github.com/bogdanfinn/tls-client/blob/fd661997e17babcff36984b3325d4760fdca7b4a/profiles/internal_browser_profiles.go#L2183
+  https://github.com/bogdanfinn/utls/blob/40d542347353c48720416399aaea024c97935f66/u_parrots.go#L2815
+- An additional iOS reference is lexiforest/curl-impersonate safari270_ios.
+  https://github.com/lexiforest/curl-impersonate/blob/050900aaeb01946c27362033f9b65033a7e03499/tests/signatures/safari270_ios.yaml
+
+diff --git a/u_browser_profiles_test.go b/u_browser_profiles_test.go
+index 5461344..f4a4df8 100644
+--- a/u_browser_profiles_test.go
++++ b/u_browser_profiles_test.go
+@@ -328,3 +328,56 @@ func TestEdge157Profile(t *testing.T) {
+ 	}
+ 	assertSigAlgGREASEReplaced(t, HelloEdge_157)
+ }
++
++func TestIOS26Profile(t *testing.T) {
++	if HelloIOS_Auto != HelloIOS_26 {
++		t.Fatalf("HelloIOS_Auto = %s, want %s", HelloIOS_Auto.Str(), HelloIOS_26.Str())
++	}
++
++	iosSpec, err := UTLSIdToSpec(HelloIOS_26)
++	if err != nil {
++		t.Fatal(err)
++	}
++	safariSpec, err := UTLSIdToSpec(HelloSafari_26_3)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if iosSpec.TLSVersMin != VersionTLS12 || iosSpec.TLSVersMax != VersionTLS13 {
++		t.Fatalf("unexpected iOS 26 TLS range [%#04x..%#04x]", iosSpec.TLSVersMin, iosSpec.TLSVersMax)
++	}
++	assertSpecMatchesExcept(t, iosSpec, safariSpec, nil)
++
++	uconn := buildTestClientHello(t, HelloIOS_26)
++	var hasHybridGroup, hasHybridShare, hasZlib, hasOldTLS bool
++	for _, ext := range uconn.Extensions {
++		switch e := ext.(type) {
++		case *SupportedCurvesExtension:
++			for _, c := range e.Curves {
++				if c == X25519MLKEM768 {
++					hasHybridGroup = true
++				}
++			}
++		case *KeyShareExtension:
++			for _, ks := range e.KeyShares {
++				if ks.Group == X25519MLKEM768 {
++					hasHybridShare = true
++				}
++			}
++		case *UtlsCompressCertExtension:
++			for _, alg := range e.Algorithms {
++				if alg == CertCompressionZlib {
++					hasZlib = true
++				}
++			}
++		case *SupportedVersionsExtension:
++			for _, v := range e.Versions {
++				if v == VersionTLS10 || v == VersionTLS11 {
++					hasOldTLS = true
++				}
++			}
++		}
++	}
++	if !hasHybridGroup || !hasHybridShare || !hasZlib || hasOldTLS {
++		t.Fatalf("iOS 26 invariant mismatch (group=%v share=%v zlib=%v oldTLS=%v)", hasHybridGroup, hasHybridShare, hasZlib, hasOldTLS)
++	}
++}
+diff --git a/u_common.go b/u_common.go
+index c6069d7..2cf78a0 100644
+--- a/u_common.go
++++ b/u_common.go
+@@ -654,11 +654,12 @@ var (
+ 	// Chrome 158 uses the shared Chrome 155-based ClientHello spec.
+ 	HelloChrome_158 = ClientHelloID{helloChrome, "158", nil, nil}
+ 
+-	HelloIOS_Auto = HelloIOS_14
++	HelloIOS_Auto = HelloIOS_26
+ 	HelloIOS_11_1 = ClientHelloID{helloIOS, "111", nil, nil} // legacy "111" means 11.1
+ 	HelloIOS_12_1 = ClientHelloID{helloIOS, "12.1", nil, nil}
+ 	HelloIOS_13   = ClientHelloID{helloIOS, "13", nil, nil}
+ 	HelloIOS_14   = ClientHelloID{helloIOS, "14", nil, nil}
++	HelloIOS_26   = ClientHelloID{helloIOS, "26", nil, nil}
+ 
+ 	HelloAndroid_11_OkHttp = ClientHelloID{helloAndroid, "11", nil, nil}
+ 
+diff --git a/u_parrots.go b/u_parrots.go
+index 4eaccd3..6342447 100644
+--- a/u_parrots.go
++++ b/u_parrots.go
+@@ -1962,6 +1962,8 @@ func utlsIdToSpec(id ClientHelloID) (ClientHelloSpec, error) {
+ 				&UtlsPaddingExtension{GetPaddingLen: BoringPaddingStyle},
+ 			},
+ 		}, nil
++	case HelloIOS_26:
++		return utlsIdToSpec(HelloSafari_26_3)
+ 	case HelloAndroid_11_OkHttp:
+ 		return ClientHelloSpec{
+ 			CipherSuites: []uint16{

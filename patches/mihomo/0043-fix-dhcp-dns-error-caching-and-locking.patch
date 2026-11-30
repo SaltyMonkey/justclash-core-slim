@@ -1,0 +1,607 @@
+Fix DHCP DNS error caching, retry backoff, and client slice locking.
+
+Extract retry/backoff state and locking helpers into dns/dhcp_retry.go so
+dns/dhcp.go takes only minimal hooks. Do not stamp the 1-hour DHCP TTL
+before DISCOVER succeeds, bound DISCOVER retry backoff up to DHCPTTL (1h),
+preserve prior DISCOVER errors during background retries so callers fail
+fast instead of blocking on 5s timeouts, clear stale interface errors on
+recovery or subnet change, wait on initial/interface recovery lookups, and
+lock d.clients reads.
+
+Related: https://github.com/getmikan/Citrus/pull/167
+
+diff --git a/dns/dhcp.go b/dns/dhcp.go
+index fdd9b2f..80306df 100644
+--- a/dns/dhcp.go
++++ b/dns/dhcp.go
+@@ -8,8 +8,6 @@ import (
+ 	"sync"
+ 	"time"
+ 
+-	"github.com/metacubex/mihomo/component/dhcp"
+-	"github.com/metacubex/mihomo/component/iface"
+ 	D "github.com/miekg/dns"
+ )
+ 
+@@ -30,6 +28,7 @@ type dhcpClient struct {
+ 	done      chan struct{}
+ 	clients   []dnsClient
+ 	err       error
++	retry     dhcpRetryState
+ }
+ 
+ var _ dnsClient = (*dhcpClient)(nil)
+@@ -37,7 +36,7 @@ var _ dnsClient = (*dhcpClient)(nil)
+ // Address implements dnsClient
+ func (d *dhcpClient) Address() string {
+ 	addrs := make([]string, 0)
+-	for _, c := range d.clients {
++	for _, c := range d.snapshotClients() {
+ 		addrs = append(addrs, c.Address())
+ 	}
+ 	return strings.Join(addrs, ",")
+@@ -54,7 +53,7 @@ func (d *dhcpClient) ExchangeContext(ctx context.Context, m *D.Msg) (msg *D.Msg,
+ }
+ 
+ func (d *dhcpClient) ResetConnection() {
+-	for _, client := range d.clients {
++	for _, client := range d.snapshotClients() {
+ 		client.ResetConnection()
+ 	}
+ }
+@@ -66,6 +65,11 @@ func (d *dhcpClient) resolve(ctx context.Context) ([]dnsClient, error) {
+ 	if err != nil {
+ 		d.err = err
+ 	} else if invalidated {
++		// Clear previous error only on initial/interface recovery or IP change; keep prior DISCOVER errors
++		// so incoming queries fail fast instead of blocking on a 60s background retry.
++		if d.clients != nil || d.retry.delay == 0 {
++			d.err = nil
++		}
+ 		done := make(chan struct{})
+ 
+ 		d.done = done
+@@ -75,8 +79,7 @@ func (d *dhcpClient) resolve(ctx context.Context) ([]dnsClient, error) {
+ 			defer cancel()
+ 
+ 			var res []dnsClient
+-			dns, err := dhcp.ResolveDNSFromDHCP(ctx, d.ifaceName)
+-			// dns never empty if err is nil
++			dns, err := d.lookupDHCP(ctx)
+ 			if err == nil {
+ 				nameserver := make([]NameServer, 0, len(dns))
+ 				for _, item := range dns {
+@@ -89,15 +92,10 @@ func (d *dhcpClient) resolve(ctx context.Context) ([]dnsClient, error) {
+ 				res = transform(nameserver, nil)
+ 			}
+ 
+-			d.lock.Lock()
+-			defer d.lock.Unlock()
+-
+-			close(done)
+-
+-			d.done = nil
+-			d.clients = res
+-			d.err = err
++			d.finishResolve(res, err, done)
+ 		}()
++	} else if d.clients != nil {
++		d.err = nil
+ 	}
+ 
+ 	d.lock.Unlock()
+@@ -110,7 +108,7 @@ func (d *dhcpClient) resolve(ctx context.Context) ([]dnsClient, error) {
+ 		d.lock.Unlock()
+ 
+ 		// initializing
+-		if res == nil && err == nil {
++		if shouldWaitForDHCP(res, err, done) {
+ 			select {
+ 			case <-done:
+ 				continue
+@@ -125,30 +123,7 @@ func (d *dhcpClient) resolve(ctx context.Context) ([]dnsClient, error) {
+ }
+ 
+ func (d *dhcpClient) invalidate() (bool, error) {
+-	if time.Now().Before(d.ifaceInvalidate) {
+-		return false, nil
+-	}
+-
+-	d.ifaceInvalidate = time.Now().Add(IfaceTTL)
+-
+-	ifaceObj, err := iface.ResolveInterface(d.ifaceName)
+-	if err != nil {
+-		return false, err
+-	}
+-
+-	addr, err := ifaceObj.PickIPv4Addr(netip.Addr{})
+-	if err != nil {
+-		return false, err
+-	}
+-
+-	if time.Now().Before(d.dnsInvalidate) && d.ifaceAddr == addr {
+-		return false, nil
+-	}
+-
+-	d.dnsInvalidate = time.Now().Add(DHCPTTL)
+-	d.ifaceAddr = addr
+-
+-	return d.done == nil, nil
++	return d.invalidateState()
+ }
+ 
+ func newDHCPClient(ifaceName string) *dhcpClient {
+diff --git a/dns/dhcp_retry.go b/dns/dhcp_retry.go
+new file mode 100644
+index 0000000..dd8c784
+--- /dev/null
++++ b/dns/dhcp_retry.go
+@@ -0,0 +1,128 @@
++package dns
++
++import (
++	"context"
++	"net/netip"
++	"time"
++
++	"github.com/metacubex/mihomo/component/dhcp"
++	"github.com/metacubex/mihomo/component/iface"
++)
++
++const dhcpMaxBackoff = DHCPTTL
++
++type dhcpRetryState struct {
++	after        time.Time
++	delay        time.Duration
++	resolveIface func(string) (netip.Prefix, error)
++	resolveDHCP  func(context.Context, string) ([]netip.Addr, error)
++	now          func() time.Time
++}
++
++func (d *dhcpClient) currentTime() time.Time {
++	if d.retry.now != nil {
++		return d.retry.now()
++	}
++	return time.Now()
++}
++
++func (d *dhcpClient) snapshotClients() []dnsClient {
++	d.lock.Lock()
++	clients := d.clients
++	d.lock.Unlock()
++	return clients
++}
++
++func (d *dhcpClient) lookupIface() (netip.Prefix, error) {
++	if d.retry.resolveIface != nil {
++		return d.retry.resolveIface(d.ifaceName)
++	}
++	ifaceObj, err := iface.ResolveInterface(d.ifaceName)
++	if err != nil {
++		return netip.Prefix{}, err
++	}
++	return ifaceObj.PickIPv4Addr(netip.Addr{})
++}
++
++func (d *dhcpClient) lookupDHCP(ctx context.Context) ([]netip.Addr, error) {
++	var (
++		dns []netip.Addr
++		err error
++	)
++	if d.retry.resolveDHCP != nil {
++		dns, err = d.retry.resolveDHCP(ctx, d.ifaceName)
++	} else {
++		dns, err = dhcp.ResolveDNSFromDHCP(ctx, d.ifaceName)
++	}
++	if err == nil && len(dns) == 0 {
++		return nil, dhcp.ErrNotFound
++	}
++	return dns, err
++}
++
++func (d *dhcpClient) finishResolve(res []dnsClient, err error, done chan struct{}) {
++	d.lock.Lock()
++	defer d.lock.Unlock()
++
++	now := d.currentTime()
++	if err == nil {
++		d.dnsInvalidate = now.Add(DHCPTTL)
++		d.retry.delay = 0
++		d.retry.after = time.Time{}
++	} else {
++		if d.retry.delay == 0 {
++			d.retry.delay = IfaceTTL
++		} else {
++			d.retry.delay *= 2
++			if d.retry.delay > dhcpMaxBackoff {
++				d.retry.delay = dhcpMaxBackoff
++			}
++		}
++		d.retry.after = now.Add(d.retry.delay)
++		d.dnsInvalidate = time.Time{}
++	}
++
++	d.done = nil
++	d.clients = res
++	d.err = err
++	close(done)
++}
++
++func (d *dhcpClient) invalidateState() (bool, error) {
++	now := d.currentTime()
++	if !d.ifaceInvalidate.IsZero() && now.Before(d.ifaceInvalidate) {
++		return false, nil
++	}
++
++	d.ifaceInvalidate = now.Add(IfaceTTL)
++
++	addr, err := d.lookupIface()
++	if err != nil {
++		return false, err
++	}
++
++	ipChanged := d.ifaceAddr != addr
++	if ipChanged {
++		d.ifaceAddr = addr
++		d.retry.delay = 0
++		d.retry.after = time.Time{}
++		d.dnsInvalidate = time.Time{}
++	}
++
++	if d.clients == nil {
++		if !d.retry.after.IsZero() && now.Before(d.retry.after) {
++			return false, nil
++		}
++		return d.done == nil, nil
++	}
++
++	if !ipChanged && now.Before(d.dnsInvalidate) {
++		return false, nil
++	}
++
++	return d.done == nil, nil
++}
++
++func shouldWaitForDHCP(res []dnsClient, err error, done <-chan struct{}) bool {
++	return done != nil && res == nil && err == nil
++}
+diff --git a/dns/dhcp_test.go b/dns/dhcp_test.go
+new file mode 100644
+index 0000000..54cb19c
+--- /dev/null
++++ b/dns/dhcp_test.go
+@@ -0,0 +1,334 @@
++package dns
++
++import (
++	"context"
++	"errors"
++	"net/netip"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++func newTestClock(initial time.Time) (func() time.Time, func(time.Duration)) {
++	var mu sync.Mutex
++	cur := initial
++	return func() time.Time {
++			mu.Lock()
++			defer mu.Unlock()
++			return cur
++		}, func(d time.Duration) {
++			mu.Lock()
++			cur = cur.Add(d)
++			mu.Unlock()
++		}
++}
++
++func waitForDHCPBackgroundDone(t *testing.T, c *dhcpClient) {
++	t.Helper()
++	deadline := time.Now().Add(3 * time.Second)
++	for time.Now().Before(deadline) {
++		c.lock.Lock()
++		done := c.done
++		c.lock.Unlock()
++		if done == nil {
++			return
++		}
++		time.Sleep(time.Millisecond)
++	}
++	t.Fatal("timed out waiting for background DHCP lookup to finish")
++}
++
++func TestDHCPClientRetriesWithBoundedBackoffAndFastFailDuringRetry(t *testing.T) {
++	getNow, advance := newTestClock(time.Unix(1_700_000_000, 0))
++
++	var ifaceErr atomic.Pointer[error]
++	var dhcpErr atomic.Pointer[error]
++	var dhcpCalls atomic.Int32
++	discErr := errors.New("dhcp discover failed")
++	ifErr := errors.New("iface unavailable")
++	dhcpErr.Store(&discErr)
++
++	var gateMu sync.Mutex
++	var hangGate chan struct{}
++	var entered chan struct{}
++
++	client := &dhcpClient{
++		ifaceName: "wan0",
++		retry: dhcpRetryState{
++			now: getNow,
++			resolveIface: func(string) (netip.Prefix, error) {
++				if p := ifaceErr.Load(); p != nil {
++					return netip.Prefix{}, *p
++				}
++				return netip.MustParsePrefix("192.168.1.2/24"), nil
++			},
++			resolveDHCP: func(context.Context, string) ([]netip.Addr, error) {
++				dhcpCalls.Add(1)
++				gateMu.Lock()
++				g := hangGate
++				e := entered
++				gateMu.Unlock()
++				if e != nil {
++					select {
++					case <-e:
++					default:
++						close(e)
++					}
++				}
++				if g != nil {
++					<-g
++				}
++				if p := dhcpErr.Load(); p != nil {
++					return nil, *p
++				}
++				return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
++			},
++		},
++	}
++
++	// First DISCOVER failure sets initial 20s backoff instead of 1h lockout.
++	if _, err := client.resolve(context.Background()); !errors.Is(err, discErr) {
++		t.Fatalf("initial resolve err = %v, want %v", err, discErr)
++	}
++	if dhcpCalls.Load() != 1 {
++		t.Fatalf("dhcpCalls = %d, want 1", dhcpCalls.Load())
++	}
++	client.lock.Lock()
++	if client.retry.delay != IfaceTTL || !client.dnsInvalidate.IsZero() {
++		client.lock.Unlock()
++		t.Fatalf("unexpected retry state after failure: delay=%v dnsInvalidate=%v", client.retry.delay, client.dnsInvalidate)
++	}
++	client.lock.Unlock()
++
++	// Within backoff (10s < IfaceTTL), resolve fails immediately without re-probing DHCP.
++	advance(10 * time.Second)
++	if _, err := client.resolve(context.Background()); !errors.Is(err, discErr) {
++		t.Fatalf("backoff resolve err = %v, want %v", err, discErr)
++	}
++	if dhcpCalls.Load() != 1 {
++		t.Fatalf("dhcpCalls during backoff = %d, want 1", dhcpCalls.Load())
++	}
++
++	// After backoff expires, a slow/hanging retry runs in background without blocking callers on d.done.
++	hang := make(chan struct{})
++	ent := make(chan struct{})
++	gateMu.Lock()
++	hangGate = hang
++	entered = ent
++	gateMu.Unlock()
++
++	advance(IfaceTTL)
++	ctxFast, cancelFast := context.WithTimeout(context.Background(), 200*time.Millisecond)
++	defer cancelFast()
++	start := time.Now()
++	if _, err := client.resolve(ctxFast); !errors.Is(err, discErr) {
++		close(hang)
++		t.Fatalf("retry-in-flight resolve err = %v, want instant cached %v", err, discErr)
++	}
++	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
++		close(hang)
++		t.Fatalf("resolve blocked %v while background DHCP retry ran, want instant error return", elapsed)
++	}
++	select {
++	case <-ent:
++	case <-time.After(time.Second):
++		close(hang)
++		t.Fatal("background DHCP retry did not start")
++	}
++
++	// Concurrent callers while retry runs still fail immediately instead of timing out at 5s.
++	ctxFast2, cancelFast2 := context.WithTimeout(context.Background(), 20*time.Millisecond)
++	defer cancelFast2()
++	if _, err := client.resolve(ctxFast2); !errors.Is(err, discErr) {
++		close(hang)
++		t.Fatalf("concurrent caller during retry got err = %v, want instant %v", err, discErr)
++	}
++
++	// Release background retry with another failure: verify backoff doubles and caps at DHCPTTL (1h).
++	gateMu.Lock()
++	hangGate = nil
++	entered = nil
++	gateMu.Unlock()
++	close(hang)
++	waitForDHCPBackgroundDone(t, client)
++
++	client.lock.Lock()
++	if client.retry.delay != 2*IfaceTTL {
++		client.lock.Unlock()
++		t.Fatalf("retry delay = %v, want %v", client.retry.delay, 2*IfaceTTL)
++	}
++	client.lock.Unlock()
++
++	for step := 0; step < 12; step++ {
++		advance(DHCPTTL + time.Second)
++		_, _ = client.resolve(context.Background())
++		waitForDHCPBackgroundDone(t, client)
++	}
++	client.lock.Lock()
++	if client.retry.delay != DHCPTTL {
++		client.lock.Unlock()
++		t.Fatalf("capped retry delay = %v, want %v", client.retry.delay, DHCPTTL)
++	}
++	client.lock.Unlock()
++
++	// Once DHCP recovers, background retry installs clients and clears d.err and retry delay.
++	dhcpErr.Store(nil)
++	advance(DHCPTTL + time.Second)
++	_, _ = client.resolve(context.Background())
++	waitForDHCPBackgroundDone(t, client)
++
++	res, err := client.resolve(context.Background())
++	if err != nil || len(res) != 1 || res[0].Address() != "udp://1.1.1.1:53" {
++		t.Fatalf("recovered resolve = (%v, %v), want [udp://1.1.1.1:53]", res, err)
++	}
++	client.lock.Lock()
++	if client.retry.delay != 0 || client.dnsInvalidate.IsZero() {
++		client.lock.Unlock()
++		t.Fatalf("state after recovery not reset: delay=%v dnsInvalidate=%v", client.retry.delay, client.dnsInvalidate)
++	}
++	client.lock.Unlock()
++
++	// Transient interface failure followed by recovery with the same IP clears d.err cleanly.
++	advance(IfaceTTL + time.Second)
++	ifaceErr.Store(&ifErr)
++	if _, err := client.resolve(context.Background()); !errors.Is(err, ifErr) {
++		t.Fatalf("iface failure err = %v, want %v", err, ifErr)
++	}
++
++	advance(IfaceTTL + time.Second)
++	ifaceErr.Store(nil)
++	res, err = client.resolve(context.Background())
++	if err != nil || len(res) != 1 {
++		t.Fatalf("post-iface-recovery resolve = (%v, %v), want cached client", res, err)
++	}
++}
++
++func TestDHCPClientWaitsOnRetryInsteadOfReturningStaleInterfaceError(t *testing.T) {
++	getNow, advance := newTestClock(time.Unix(1_700_000_000, 0))
++
++	var ifaceReady atomic.Bool
++	entered := make(chan struct{})
++	release := make(chan struct{})
++
++	client := &dhcpClient{
++		ifaceName: "wan0",
++		retry: dhcpRetryState{
++			now: getNow,
++			resolveIface: func(string) (netip.Prefix, error) {
++				if !ifaceReady.Load() {
++					return netip.Prefix{}, errors.New("iface down")
++				}
++				return netip.MustParsePrefix("192.168.1.2/24"), nil
++			},
++			resolveDHCP: func(context.Context, string) ([]netip.Addr, error) {
++				close(entered)
++				<-release
++				return []netip.Addr{netip.MustParseAddr("8.8.8.8")}, nil
++			},
++		},
++	}
++
++	if _, err := client.resolve(context.Background()); err == nil {
++		t.Fatal("expected initial interface failure")
++	}
++
++	ifaceReady.Store(true)
++	advance(IfaceTTL + time.Second)
++
++	type result struct {
++		clients []dnsClient
++		err     error
++	}
++	out := make(chan result, 1)
++	go func() {
++		c, err := client.resolve(context.Background())
++		out <- result{c, err}
++	}()
++
++	<-entered
++	select {
++	case r := <-out:
++		t.Fatalf("resolve returned stale error before DHCP completed: (%v, %v)", r.clients, r.err)
++	case <-time.After(20 * time.Millisecond):
++	}
++
++	close(release)
++	r := <-out
++	if r.err != nil || len(r.clients) != 1 || client.Address() != "udp://8.8.8.8:53" {
++		t.Fatalf("unexpected resolve result (%v, %v), Address=%q", r.clients, r.err, client.Address())
++	}
++	client.ResetConnection()
++}
++
++func TestDHCPClientSnapshotLocksClientsReads(t *testing.T) {
++	client := &dhcpClient{ifaceName: "wan0"}
++	c1 := transform([]NameServer{{Addr: "1.1.1.1:53", Net: "udp"}}, nil)
++	c2 := transform([]NameServer{{Addr: "8.8.8.8:53", Net: "udp"}}, nil)
++
++	var wg sync.WaitGroup
++	wg.Add(2)
++	go func() {
++		defer wg.Done()
++		for i := 0; i < 200; i++ {
++			done := make(chan struct{})
++			if i%2 == 0 {
++				client.finishResolve(c1, nil, done)
++			} else {
++				client.finishResolve(c2, nil, done)
++			}
++		}
++	}()
++	go func() {
++		defer wg.Done()
++		for i := 0; i < 200; i++ {
++			_ = client.Address()
++			client.ResetConnection()
++		}
++	}()
++	wg.Wait()
++}
++
++func TestDHCPClientIPChangeResetsBackoff(t *testing.T) {
++	getNow, advance := newTestClock(time.Unix(1_700_000_000, 0))
++
++	var curPrefix atomic.Value
++	curPrefix.Store(netip.MustParsePrefix("192.168.1.2/24"))
++	var dhcpErr atomic.Pointer[error]
++	discErr := errors.New("dhcp unavailable")
++	dhcpErr.Store(&discErr)
++
++	client := &dhcpClient{
++		ifaceName: "wan0",
++		retry: dhcpRetryState{
++			now: getNow,
++			resolveIface: func(string) (netip.Prefix, error) {
++				return curPrefix.Load().(netip.Prefix), nil
++			},
++			resolveDHCP: func(context.Context, string) ([]netip.Addr, error) {
++				if p := dhcpErr.Load(); p != nil {
++					return nil, *p
++				}
++				return []netip.Addr{netip.MustParseAddr("9.9.9.9")}, nil
++			},
++		},
++	}
++
++	if _, err := client.resolve(context.Background()); !errors.Is(err, discErr) {
++		t.Fatalf("initial err = %v, want %v", err, discErr)
++	}
++	// Trigger a second failure so backoff rises to 40s.
++	advance(IfaceTTL + time.Second)
++	_, _ = client.resolve(context.Background())
++	waitForDHCPBackgroundDone(t, client)
++
++	// Switching to a new subnet/IP before the backoff expires must reset backoff and await the new DISCOVER.
++	dhcpErr.Store(nil)
++	curPrefix.Store(netip.MustParsePrefix("10.0.0.5/24"))
++	advance(IfaceTTL + time.Second)
++
++	res, err := client.resolve(context.Background())
++	if err != nil || len(res) != 1 || res[0].Address() != "udp://9.9.9.9:53" {
++		t.Fatalf("post-ip-change resolve = (%v, %v), want [udp://9.9.9.9:53]", res, err)
++	}
++}
