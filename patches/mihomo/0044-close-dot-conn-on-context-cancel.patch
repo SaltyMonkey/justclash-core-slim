@@ -5,15 +5,24 @@ hardcoded 5s client timeout while selecting on ctx.Done(), leaving TLS
 sockets and goroutines dangling until the 5s timeout expired and occasionally
 returning canceled connections to the reuse pool.
 
-Watch ctx with context.AfterFunc in dnsOverTLS.exchangeConn to close the
-active connection immediately upon cancellation, avoid pooling canceled
+Watch ctx with contextutils.AfterFunc in dnsOverTLS.exchangeConn to close
+the active connection immediately upon cancellation, avoid pooling canceled
 connections, and skip non-cancelable allocations when ctx.Done() is nil.
+Use the existing wrapper to support Go 1.20 as well as newer Go versions.
 
 diff --git a/dns/dot.go b/dns/dot.go
-index 78baef1..9eb7325 100644
+index 78baef1..044ac73 100644
 --- a/dns/dot.go
 +++ b/dns/dot.go
-@@ -26,6 +26,7 @@ type dnsOverTLS struct {
+@@ -9,6 +9,7 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	"github.com/metacubex/mihomo/common/contextutils"
+ 	"github.com/metacubex/mihomo/common/deque"
+ 	"github.com/metacubex/mihomo/component/ca"
+ 	C "github.com/metacubex/mihomo/constant"
+@@ -26,6 +27,7 @@ type dnsOverTLS struct {
  	skipCertVerify bool
  	nameCertVerify string
  	disableReuse   bool
@@ -21,7 +30,7 @@ index 78baef1..9eb7325 100644
  
  	access      sync.Mutex
  	connections deque.Deque[net.Conn] // LIFO
-@@ -76,18 +77,8 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
+@@ -76,18 +78,8 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
  				isOldConn = false
  			}
  
@@ -41,7 +50,7 @@ index 78baef1..9eb7325 100644
  				conn = nil
  				if isOldConn { // retry
  					continue
-@@ -118,7 +109,50 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
+@@ -118,7 +110,50 @@ func (t *dnsOverTLS) ExchangeContext(ctx context.Context, m *D.Msg) (*D.Msg, err
  	}
  }
  
@@ -53,7 +62,7 @@ index 78baef1..9eb7325 100644
 +
 +	var stop func() bool
 +	if ctx.Done() != nil {
-+		stop = context.AfterFunc(ctx, func() {
++		stop = contextutils.AfterFunc(ctx, func() {
 +			_ = conn.Close()
 +		})
 +	}
