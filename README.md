@@ -264,6 +264,7 @@ clear disabled-feature errors rather than confusing decode failures:
 Stable releases follow upstream version tags. `Prerelease-Alpha` is the rolling
 prerelease; its assets are replaced when a new Alpha version is published.
 Runtime versions have a `-slim` suffix. Each target has one build without gVisor.
+The build matrix omits Go 1.20 variants for Windows, macOS, and Linux.
 
 Releases include the corresponding source in `custom-core-source.tar.gz` and
 Go dependency sources in `vendor.tar.gz` alongside the binaries.
