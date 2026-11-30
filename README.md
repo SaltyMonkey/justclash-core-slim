@@ -1,10 +1,49 @@
 # JustClash Core Slim
 
-A streamlined mihomo core for the JustClash project, intended for routers and
-other devices with limited resources. Optional protocols and components are
-excluded to reduce the binary size and dependencies.
+[![Latest JustClash Core Slim stable release][core-stable-badge]][core-stable-release]
+[![JustClash Core Slim Alpha prerelease][core-alpha-badge]][core-alpha-release]
+[![Latest upstream Mihomo release][mihomo-upstream-badge]][mihomo-upstream-release]
 
-The core can also be used independently of JustClash with a mihomo-compatible
+[core-stable-badge]: https://img.shields.io/github/v/release/SaltyMonkey/justclash-core-slim?label=Core%20Stable&display_name=tag&sort=date
+[core-stable-release]: https://github.com/SaltyMonkey/justclash-core-slim/releases/latest
+[core-alpha-badge]: https://img.shields.io/github/v/release/SaltyMonkey/justclash-core-slim?label=Core%20Alpha&color=orange&display_name=tag&include_prereleases&filter=Prerelease-Alpha&sort=date
+[core-alpha-release]: https://github.com/SaltyMonkey/justclash-core-slim/releases/tag/Prerelease-Alpha
+[mihomo-upstream-badge]: https://img.shields.io/github/v/release/MetaCubeX/mihomo?label=Mihomo%20upstream&color=blueviolet&display_name=tag&sort=date
+[mihomo-upstream-release]: https://github.com/MetaCubeX/mihomo/releases/latest
+
+A compact, patched `mihomo` core for the JustClash project.
+
+This build reduces binary size and dependencies, fixes known upstream issues,
+and includes selected backports, memory and CPU optimizations, and targeted
+features.
+
+- **Reduced build footprint:** compiled without gVisor, removing optional mesh
+  VPN and proxy protocols, HTTP `/debug` endpoints, controller core self-update,
+  and `BundleMRS.7z` extraction while skipping excluded nodes cleanly in proxy
+  providers.
+- **Memory, allocation, and hot-path efficiency:** 32 KiB HTTP/2 send scratch
+  buffer cap and timer cleanup on closed connections, buffer-reusing `MRS`
+  decoding, generation-cached `GEOSITE` matchers without retained raw slices,
+  capped concurrency for cold GeoData loads, skipped per-miss rule tracking and
+  unobserved `DEBUG` formatting, idle TPROXY UDP / WebSocket cleanup, and
+  bounded provider and UI downloads.
+- **DNS and transport stability:** DoQ dial coalescing and stream-ownership
+  tracking, immediate DoT socket close on cancellation, DHCP DNS retry and error
+  recovery fixes, `LookupIP4P` IPv4 panic and Teredo fixes, atomic Fake-IP
+  persistence, SOCKS5 UDP slice-bound and `407` HTTP proxy fixes, serialized
+  WireGuard reloads, local socket-exhaustion retry stops, XHTTP/REALITY updates,
+  controller HTTP hardening, and `custom-certificates` config support.
+- **Providers, health checks, routing, and updaters:** deduplicated and capped
+  health probes with failing-node checks before group refreshes, `url-test` /
+  `fallback` and extra-filter fixes, smarter provider backoff, sniffer
+  zero-byte EOF handling, custom GeoDAT / `GeoIP.dat` compatibility, HTTP `2xx`
+  checks on UI and initial geodata downloads, and resilient GEO update loops.
+- **Added capabilities.** Lightweight `GET /connections/count` API, SOCKS5
+  local DNS resolution (`resolve-destination`), `least-connections` and
+  `time-rotation` load balancing, and `Last-Modified` / `If-Modified-Since`
+  caching alongside `ETag`.
+
+The core can also be used independently of JustClash with a `mihomo`-compatible
 configuration, subject to the differences below. This is an unofficial version;
 it is not affiliated with or maintained by MetaCubeX.
 
@@ -23,39 +62,93 @@ and Snell are supported.
 
 ## Removed functionality
 
-- EasyTier, Tailscale and ZeroTier.
-- TrustTunnel, Hysteria 1 (including FakeTCP), ShadowQUIC, OpenVPN and ShadowsocksR.
-- gVisor and the `mixed` TUN stack. TUN accepts only `system` and `mips`;
-  unsupported stack settings are rejected. HTTP/SOCKS mixed listeners remain
-  available.
-- HTTP `/debug` endpoints. Ordinary logging remains available.
-- Core self-update through the controller API. Update the binary through
-  JustClash or replace it manually. UI and GEO database updates remain available.
-- Extraction of rule providers from `BundleMRS.7z`. Ordinary local and remote
-  rule-provider sources, including individual MRS files, remain supported.
+To reduce binary size, external dependencies, and hot-path overhead on
+resource-constrained targets, the following upstream components and behaviors
+are excluded:
 
-Proxy providers skip nodes using excluded protocols and report a warning. An
-update with no supported nodes fails and keeps the previous provider list.
-Other configuration errors remain errors, including an explicitly configured
-unsupported proxy outside a provider.
+- **Mesh VPN integrations (`EasyTier`, `Tailscale`, `ZeroTier`):** excluded at
+  compile time (Tailscale is also unavailable without `gVisor`). Built-in
+  transports and tunnels such as WireGuard remain available.
+- **Legacy and niche proxy protocols:** outbound support is excluded for
+  `Hysteria 1` (including FakeTCP), `OpenVPN`, and `ShadowsocksR` (`ssr`), and
+  both outbound and inbound support are excluded for `TrustTunnel` and
+  `ShadowQUIC`. `Hysteria 2`, standard `Shadowsocks`, `Snell`, and all other
+  built-in proxy protocols and listeners remain supported.
+- **`gVisor` and the `mixed` TUN stack:** each target has a single build
+  without `gVisor`. Configuration decoding restricts `tun.stack` to `system`
+  and `mips`; configuring `gvisor` or `mixed` is rejected. This removes only the
+  `mixed` TUN stack; the `mixed` HTTP/SOCKS5 inbound listener remains available.
+- **HTTP `/debug` profiling endpoints:** `/debug/pprof/`, `/debug/vars`, and
+  `PUT /debug/gc` are omitted from the controller router and return `404`, even
+  with `log-level: debug`. Regular API routes, authentication, the web UI,
+  `/memory`, and core `DEBUG` logging remain available.
+- **Controller core self-update:** the core upgrade endpoint returns
+  `403 Forbidden`. Update the core through JustClash or replace the binary
+  manually; UI and GEO database updates remain available.
+- **`BundleMRS.7z` archive extraction:** built-in 7-Zip extraction for
+  `BundleMRS.7z` rule bundles is omitted. Rule providers configured with a
+  bundle path receive an explicit error so fetching continues with ordinary local
+  or remote rule-provider sources (including individual `.mrs` files).
+- **Per-rule miss tracking:** top-level rule evaluation no longer updates
+  `missCount` or `missAt` on non-matching checks, eliminating per-miss
+  `time.Now()` calls and atomic writes. Miss counters remain `0`, while hit
+  counters (`HitCount`, `HitAt`) and enabling/disabling rules remain unchanged.
+
+### How excluded protocols behave in configuration
+
+Option structs for excluded protocols are preserved so YAML/JSON parsing reports
+clear disabled-feature errors rather than confusing decode failures:
+
+- **Explicit proxies or listeners:** referencing an excluded protocol directly
+  under `proxies` or `listeners` fails configuration loading with an explicit
+  disabled error before creating any resources.
+- **Proxy providers (subscriptions):** nodes using excluded protocols are
+  skipped with a warning log while supported nodes continue loading. If an
+  update ends up with zero supported nodes, the update fails and retains the
+  previous node list; other provider parse errors remain fatal.
 
 ## Added functionality
 
-- **Connection-count API:** `GET /connections/count` returns `{"count":N}`
-  without collecting the full connection list. WebSocket clients receive the
-  count immediately and then at `interval` milliseconds: default 1000, accepted
-  range 100–60000. The endpoint uses the existing controller authentication.
-- **Local destination resolution for SOCKS5:** `resolve-destination: true` on a
-  SOCKS5 outbound resolves TCP destination names through the core's main DNS
-  resolver before connecting through the proxy. It respects `ip-version` and
-  defaults to `false`. `proxy-server-nameserver` still resolves the SOCKS server;
-  this option does not use `direct-nameserver` for destination lookups.
-- **Least-connections balancing:** `strategy: least-connections` in a
-  `load-balance` group selects an available node with the fewest active
-  connections relative to its share. TCP connections and UDP sessions count
-  together, including pending connection attempts. Repeating a node in an
-  explicit `proxies` list increases its share; filtering can deduplicate entries.
-  The strategy does not keep sessions on one exit and does not support `hash-key`.
+- **Lightweight connection-count API (`GET /connections/count`):** returns
+  `{"count":N}` without building or serializing a snapshot of every open
+  connection as `GET /connections` does, reducing allocation and CPU overhead
+  when monitoring routers. Plain HTTP requests return a single JSON response;
+  WebSocket upgrades push the count immediately and then every `interval` ms
+  (default `1000`, accepted range `100`–`60000`). Invalid intervals fail with
+  `400 Bad Request` before upgrading, disconnected streams exit promptly, and
+  standard controller authentication applies.
+- **Local destination DNS resolution for SOCKS5 (`resolve-destination`):**
+  setting `resolve-destination: true` on a `socks5` outbound (defaults to
+  `false`) resolves TCP destination hostnames through the core's main DNS
+  resolver instead of letting the remote SOCKS5 server resolve them. It
+  respects `ip-version` and clears the original hostname before the SOCKS5
+  handshake so the server dials the resolved IP directly.
+  `proxy-server-nameserver` still resolves the SOCKS5 server itself;
+  `direct-nameserver` is not used for destination lookups, UDP keeps its
+  existing behavior, and DNS transports use their bootstrap resolver before
+  entering a local-resolving SOCKS5 outbound.
+- **Least-connections balancing (`strategy: least-connections`):** selects an
+  alive node in a `load-balance` group with the fewest active connections
+  relative to its share (upstream PR #3328). Live TCP connections, live UDP
+  sessions, and pending dial attempts are counted together (reserved when
+  dialing starts and released on dial error or close). Dead members are skipped
+  and ties rotate. Repeating a node in an explicit `proxies` list increases its
+  weight proportionally unless deduplicated by filters. Does not pin sessions to
+  one exit, does not measure latency or throughput, and rejects `hash-key`.
+- **Time-based rotation (`strategy: time-rotation`).** New connections use
+  the same healthy member for a fixed 10-minute window. The first connection
+  after the window expires selects the next healthy member in group order
+  and starts a new window. The next connection also advances the selection
+  if the current member goes down or leaves the group. Open TCP connections
+  and UDP sessions keep their original member. The group `interval` controls
+  health checks.
+- **Conditional HTTP caching with `Last-Modified` (`If-Modified-Since`):**
+  alongside `ETag` (`If-None-Match`), when ETag caching is enabled, provider and
+  resource downloads persist `Last-Modified` validators in the ETag cache
+  (backwards-compatibly with existing entries) and send `If-Modified-Since` when
+  cached validators match the stored content hash. Rotated validators refresh on
+  `304 Not Modified` only when changed, empty headers are not persisted, and the
+  global ETag flag uses atomic access.
 
 ## Other differences
 
@@ -72,24 +165,41 @@ unsupported proxy outside a provider.
 - **Fallback selection:** if the saved proxy is absent after a provider refresh,
   the group uses its first alive proxy and preserves the saved selection for
   when that proxy returns.
+- **Dial-failure health checks:** when dial failures trigger a health check in
+  `url-test`, `fallback`, or `load-balance` (keeping `fallback` and
+  `load-balance` UDP handling unchanged), the group probes the failing node first
+  through the shared deduplicated probe controller (global cap `20`) and only
+  refreshes that group's remaining filtered members if the failing node stays
+  dead.
 - **Provider retries.** An overdue provider refresh runs once at startup. Failed
   initial downloads and cache writes follow retry backoff. Automatic retries
-  after HTTP `404`, `410`, or `429` wait half the configured provider
+  after HTTP `401`, `404`, `410`, or `429` wait half the configured provider
   `interval`, rounded up to whole seconds. Other retry delays triple after each
   successive failure, up to the provider interval.
 - **Provider download limits.** HTTP responses larger than the provider's
-  `size-limit` are rejected before parsing, preserving the previous cache.
+  `size-limit` are rejected from `Content-Length` before reading the body or
+  before parsing, preserving the previous cache.
 - **GeoDAT validation.** Valid custom GeoIP and GeoSite `.dat` files can omit the
   `CN` category. The updater decodes downloaded replacements before saving them.
+- **GeoIP MMDB lookup.** Searching for `Country.mmdb`, `geoip.db`, or
+  `geoip.metadb` preserves `GeoIP.dat` as `GeoipName` so GeoIP DAT verification
+  and updates continue working alongside MMDB files (upstream PR #3275, with
+  downstream tests).
+- **GeoSite matcher caching.** `GEOSITE` rules cache their resolved domain
+  matcher by cache generation, avoiding repeated global cache lookups and
+  per-lookup allocations while preserving reloads via `ClearGeoSiteCache`
+  (upstream PR #3433).
+- **GeoData startup memory.** Raw GeoSite category domain slices are not retained
+  after matcher compilation, and concurrent cold GeoIP/GeoSite loads are
+  capped at two.
 - **XHTTP compatibility:** corrected path/query handling, default padding and
   selected `sc-*` values for zero ranges, and import of numeric/string ranges
   and download XMUX settings from `extra`.
-- **REALITY version advertisement:** the client advertises `26.11.9` instead of
-  `1.8.2` for testing server-side `minVer` checks. Only the advertised version
-  changes; this does not provide full feature compatibility with Xray `26.11.9`.
-  ML-DSA-65 certificate verification (`mldsa65Verify`) is not implemented.
-  Passing the version check does not add that verification or guarantee a
-  successful connection with the server's configuration.
+- **REALITY version advertisement.** The client advertises `26.11.9` instead of
+  `1.8.2` for server-side `minVer` checks. It verifies REALITY certificates using
+  Ed25519/HMAC-SHA512. Xray's optional `mldsa65Verify` would require a separate
+  REALITY certificate check in the client. The uTLS ML-DSA patch covers the
+  standard TLS 1.3 `CertificateVerify` message.
 - **Controller behavior:** `/memory` reports actual usage from the first message.
   Individual proxy delay tests stop when their API request is cancelled.
   Request headers and TLS handshakes have a 15-second timeout, idle keep-alive
@@ -117,6 +227,37 @@ unsupported proxy outside a provider.
   synchronously to reduce temporary allocations while loading rule providers.
   The binary format and loaded rule representation are unchanged.
 - **Custom TLS certificates:** the configuration key is `custom-certificates`.
+- **Sniffer `skipList`:** zero-byte `EOF` and closed pre-connects before the
+  first payload byte do not populate the 600-second sniffing skip cache for a
+  destination IP and port.
+- **UI downloads.** External UI archive downloads require HTTP `2xx` responses,
+  cap the archive size at 48 MiB, and reject ZIP or `tar.gz` archives with more
+  than 10,000 entries.
+- **GEO updates and initial downloads.** The periodic GEO updater keeps
+  running even if startup timestamp lookup or the initial update fails
+  (adapted from Citrus), retrying after half the update interval on failed
+  updates. Initial geodata downloads require HTTP `2xx` responses before opening
+  the target file, avoiding error pages on disk.
+- **XHTTP HTTP/2 dial coalescing.** Concurrent cold or stalled HTTP/2 dials
+  for XHTTP transports share one leading attempt per address with TCP-progress
+  and backup-dial timers (ported from mihomo-proxy-ros via Prizrak-Core), so
+  `reuse-settings` `max-connections` bounds underlying sockets as well as
+  transports.
+- **Updated uTLS browser fingerprints.** `chrome` selects `HelloChrome_158`
+  from four IDs (155, 156, 157, 158) that share a Chrome 155-based ClientHello.
+  It sends `trust_anchors`. `edge` selects `HelloEdge_157`, which uses the
+  Chrome 155 spec with `trust_anchors` removed. `firefox` selects `HelloFirefox_161` from
+  three IDs (156, 160, 161) with the same ClientHello and a uniformly random
+  GREASE ECH encapsulated key. `ios` selects `HelloIOS_26`, which reuses
+  `HelloSafari_26_3`. uTLS also keeps the private keys for secondary classical
+  shares and shuffles the movable Chrome extensions uniformly with `crypto/rand`.
+  The [uTLS patch headers](patches/utls) give the specific profile, capture,
+  and implementation references.
+- **Go 1.27 and ML-DSA.** Default builds use the MetaCubeX Go 1.27 fork.
+  Chrome and Edge advertise ML-DSA-44, ML-DSA-65, and ML-DSA-87 on all supported
+  Go versions. If a server selects one of these schemes for `CertificateVerify`,
+  uTLS handles it on Go 1.27 and later. The Firefox profile advertises ECDSA
+  and RSA signature schemes.
 
 ## Releases
 
@@ -133,12 +274,31 @@ JustClash Core Slim is based on [MetaCubeX/mihomo](https://github.com/MetaCubeX/
 and is distributed under the [GNU General Public License, version 3](LICENSE).
 This is an unofficial distribution, not an official MetaCubeX release.
 
-Some changes adapt work from mihomo contributors and other projects, including
-[Citrus](https://github.com/getmikan/Citrus) and
-[prizrak-http](https://github.com/legiz-ru/prizrak-http). Those contributions remain
-the work of their respective authors. Source references are retained with the
-relevant changes; this project does not claim sole authorship of incorporated
-code or ownership of the original projects, names or trademarks.
+- Core and HTTP patches adapt work from Mihomo contributors,
+  [Citrus](https://github.com/getmikan/Citrus),
+  [Prizrak-Core](https://github.com/legiz-ru/Prizrak-Core),
+  [mihomo-proxy-ros](https://github.com/Medium1992/mihomo-proxy-ros),
+  [prizrak-http](https://github.com/legiz-ru/prizrak-http),
+  [MetaCubeX/http](https://github.com/MetaCubeX/http), and
+  [heiher/frp](https://github.com/heiher/frp/blob/ip4p/client/ip4p.go).
+- uTLS patches draw on [MetaCubeX/utls](https://github.com/MetaCubeX/utls),
+  [refraction-networking/utls](https://github.com/refraction-networking/utls),
+  [Prizrak uTLS](https://github.com/legiz-ru/prizrak-utls), and
+  [Medium1992/utls](https://github.com/Medium1992/utls).
+- Browser references include [bogdanfinn/tls-client](https://github.com/bogdanfinn/tls-client),
+  [bogdanfinn/utls](https://github.com/bogdanfinn/utls),
+  [curl-impersonate](https://github.com/lexiforest/curl-impersonate),
+  [Chrome Root Store](https://chromium.googlesource.com/chromium/src/+/refs/tags/155.0.8059.40/net/data/ssl/chrome_root_store/root_store.textproto),
+  and [BoringSSL](https://github.com/google/boringssl/blob/a365138ac60f38b64bfc608b493e0f879845cb88/ssl/handshake_client.c#L530).
+- Other references include [Xray-core](https://github.com/XTLS/Xray-core/blob/v26.11.9/core/core.go),
+  [Xray REALITY docs](https://github.com/XTLS/Xray-docs-next/blob/main/docs/en/config/transports/reality.md),
+  [MetaCubeX/go](https://github.com/MetaCubeX/go), and
+  [MetaCubeX LoongArch ABI 1](https://github.com/MetaCubeX/loongarch64-golang).
+
+Those contributions remain the work of their respective authors. Source
+references and revisions are retained with the relevant changes in
+[`patches/`](patches). This project does not claim sole authorship of
+incorporated code or ownership of the original projects, names or trademarks.
 
 The core also includes third-party libraries and other components. Each retains
 its applicable license, copyright notices and attribution requirements. The
