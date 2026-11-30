@@ -7,7 +7,7 @@ underlying TCP/TLS sockets alongside reuse-settings max-connections.
 
 Ported from Medium1992/mihomo-proxy-ros (6e96723) via
 legiz-ru/Prizrak-Core (db6db32d..2c12a686), adapting tests to the
-five-argument upstream NewTransport signature and omitting packet-up
+stable and Alpha NewTransport signatures and omitting packet-up
 request-body replay tests.
 
 diff --git a/transport/xhttp/client.go b/transport/xhttp/client.go
@@ -34,10 +34,10 @@ index 51f3163..f204ec0 100644
  	case "stream-one", "stream-up", "packet-up":
 diff --git a/transport/xhttp/client_dial_test.go b/transport/xhttp/client_dial_test.go
 new file mode 100644
-index 0000000..b028df3
+index 0000000..e400a8f
 --- /dev/null
 +++ b/transport/xhttp/client_dial_test.go
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,133 @@
 +package xhttp
 +
 +import (
@@ -55,11 +55,23 @@ index 0000000..b028df3
 +	"github.com/stretchr/testify/assert"
 +)
 +
++// Alpha adds a receive-buffer argument. Use its default in the coalescing tests.
++func newCoalesceTestTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFunc, alpn []string, keepAlivePeriod time.Duration) http.RoundTripper {
++	switch newTransport := any(NewTransport).(type) {
++	case func(DialRawFunc, WrapTLSFunc, DialQUICFunc, []string, time.Duration) http.RoundTripper:
++		return newTransport(dialRaw, wrapTLS, dialQUIC, alpn, keepAlivePeriod)
++	case func(DialRawFunc, WrapTLSFunc, DialQUICFunc, []string, time.Duration, int) http.RoundTripper:
++		return newTransport(dialRaw, wrapTLS, dialQUIC, alpn, keepAlivePeriod, 0)
++	default:
++		panic("unsupported xhttp.NewTransport signature")
++	}
++}
++
 +// h2CoalescedTransport is the HTTP/2 transport as NewClient uses it, with
 +// CoalesceDials on.
 +func h2CoalescedTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc) http.RoundTripper {
 +	return CoalesceDials(func() http.RoundTripper {
-+		return NewTransport(dialRaw, wrapTLS, nil, nil, 0)
++		return newCoalesceTestTransport(dialRaw, wrapTLS, nil, nil, 0)
 +	})()
 +}
 +
@@ -842,7 +854,7 @@ index 0000000..cfd924b
 +}
 diff --git a/transport/xhttp/dial_coalesce_backup_test.go b/transport/xhttp/dial_coalesce_backup_test.go
 new file mode 100644
-index 0000000..eb064f4
+index 0000000..bdebb20
 --- /dev/null
 +++ b/transport/xhttp/dial_coalesce_backup_test.go
 @@ -0,0 +1,489 @@
@@ -871,7 +883,7 @@ index 0000000..eb064f4
 +	t.Helper()
 +	var handshakes atomic.Int64
 +	mk := CoalesceDials(func() http.RoundTripper {
-+		return NewTransport(func(ctx context.Context) (net.Conn, error) {
++		return newCoalesceTestTransport(func(ctx context.Context) (net.Conn, error) {
 +			n := d.dials.Add(1)
 +			if wait := delay(n); wait > 0 {
 +				select {
@@ -1148,7 +1160,7 @@ index 0000000..eb064f4
 +	for _, rtt := range []time.Duration{1250 * time.Millisecond, 2 * time.Second} {
 +		var d dialCounter
 +		mk := CoalesceDials(func() http.RoundTripper {
-+			return NewTransport(func(ctx context.Context) (net.Conn, error) {
++			return newCoalesceTestTransport(func(ctx context.Context) (net.Conn, error) {
 +				d.dials.Add(1)
 +				select {
 +				case <-time.After(rtt):
@@ -1337,7 +1349,7 @@ index 0000000..eb064f4
 +}
 diff --git a/transport/xhttp/dial_coalesce_more_test.go b/transport/xhttp/dial_coalesce_more_test.go
 new file mode 100644
-index 0000000..e0e64e0
+index 0000000..cf3b562
 --- /dev/null
 +++ b/transport/xhttp/dial_coalesce_more_test.go
 @@ -0,0 +1,454 @@
@@ -1533,7 +1545,7 @@ index 0000000..e0e64e0
 +	var calls atomic.Int64
 +	hungDone := make(chan struct{})
 +	rt := CoalesceDials(func() http.RoundTripper {
-+		return NewTransport(func(ctx context.Context) (net.Conn, error) {
++		return newCoalesceTestTransport(func(ctx context.Context) (net.Conn, error) {
 +			if calls.Add(1) == 1 {
 +				// The first dial hangs, like a handshake under a block.
 +				<-ctx.Done()
@@ -1729,7 +1741,7 @@ index 0000000..e0e64e0
 +
 +			var d dialCounter
 +			makeTransport := func() http.RoundTripper {
-+				return NewTransport(func(ctx context.Context) (net.Conn, error) {
++				return newCoalesceTestTransport(func(ctx context.Context) (net.Conn, error) {
 +					d.dials.Add(1)
 +					time.Sleep(20 * time.Millisecond)
 +					c, err := (&net.Dialer{}).DialContext(ctx, "tcp", addr)
@@ -1797,7 +1809,7 @@ index 0000000..e0e64e0
 +}
 diff --git a/transport/xhttp/dial_coalesce_stand_test.go b/transport/xhttp/dial_coalesce_stand_test.go
 new file mode 100644
-index 0000000..0db453c
+index 0000000..c20c0bd
 --- /dev/null
 +++ b/transport/xhttp/dial_coalesce_stand_test.go
 @@ -0,0 +1,609 @@
@@ -1959,7 +1971,7 @@ index 0000000..0db453c
 +func standClient(t *testing.T, addr, mode string, reuse *ReuseConfig, wrap func(TransportMaker) TransportMaker) *Client {
 +	t.Helper()
 +	var mk TransportMaker = func() http.RoundTripper {
-+		return NewTransport(func(ctx context.Context) (net.Conn, error) {
++		return newCoalesceTestTransport(func(ctx context.Context) (net.Conn, error) {
 +			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 +		}, func(ctx context.Context, c net.Conn, _ bool) (net.Conn, error) {
 +			tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
@@ -2412,7 +2424,7 @@ index 0000000..0db453c
 +}
 diff --git a/transport/xhttp/dial_coalesce_test.go b/transport/xhttp/dial_coalesce_test.go
 new file mode 100644
-index 0000000..b228be4
+index 0000000..077c1fa
 --- /dev/null
 +++ b/transport/xhttp/dial_coalesce_test.go
 @@ -0,0 +1,661 @@
@@ -2466,7 +2478,7 @@ index 0000000..b228be4
 +func coalescedTestTransport(t *testing.T, addr string, d *dialCounter, delay time.Duration) http.RoundTripper {
 +	t.Helper()
 +	mk := CoalesceDials(func() http.RoundTripper {
-+		return NewTransport(func(ctx context.Context) (net.Conn, error) {
++		return newCoalesceTestTransport(func(ctx context.Context) (net.Conn, error) {
 +			d.dials.Add(1)
 +			if delay > 0 {
 +				select {
@@ -2784,7 +2796,7 @@ index 0000000..b228be4
 +	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
 +	var calls atomic.Int64
 +	rt := CoalesceDials(func() http.RoundTripper {
-+		return NewTransport(func(ctx context.Context) (net.Conn, error) {
++		return newCoalesceTestTransport(func(ctx context.Context) (net.Conn, error) {
 +			if calls.Add(1) == 1 {
 +				return nil, errors.New("first dial fails")
 +			}
@@ -2829,7 +2841,7 @@ index 0000000..b228be4
 +	dialRaw := func(context.Context) (net.Conn, error) { return nil, errors.New("unused") }
 +	wrapTLS := func(_ context.Context, c net.Conn, _ bool) (net.Conn, error) { return c, nil }
 +	for _, alpn := range [][]string{{"http/1.1"}, {"h3"}} {
-+		rt := CoalesceDials(func() http.RoundTripper { return NewTransport(dialRaw, wrapTLS, nil, alpn, 0) })()
++		rt := CoalesceDials(func() http.RoundTripper { return newCoalesceTestTransport(dialRaw, wrapTLS, nil, alpn, 0) })()
 +		if _, ok := rt.(*coalescingTransport); ok {
 +			t.Fatalf("alpn %v transport was wrapped", alpn)
 +		}
@@ -2915,7 +2927,7 @@ index 0000000..b228be4
 +	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
 +	var calls atomic.Int64
 +	rt := CoalesceDials(func() http.RoundTripper {
-+		return NewTransport(func(ctx context.Context) (net.Conn, error) {
++		return newCoalesceTestTransport(func(ctx context.Context) (net.Conn, error) {
 +			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 +		}, func(ctx context.Context, c net.Conn, _ bool) (net.Conn, error) {
 +			tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
@@ -2963,7 +2975,7 @@ index 0000000..b228be4
 +	var dials atomic.Int64
 +	dialed := make(chan struct{})
 +	rt := CoalesceDials(func() http.RoundTripper {
-+		return NewTransport(func(ctx context.Context) (net.Conn, error) {
++		return newCoalesceTestTransport(func(ctx context.Context) (net.Conn, error) {
 +			return (&net.Dialer{}).DialContext(ctx, "tcp", addr)
 +		}, func(ctx context.Context, c net.Conn, _ bool) (net.Conn, error) {
 +			tc := tls.Client(c, &tls.Config{NextProtos: []string{"h2"}, InsecureSkipVerify: true})
