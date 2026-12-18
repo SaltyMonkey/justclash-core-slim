@@ -216,10 +216,29 @@ echo "Release tag:  $RELEASE_TAG"
 
 echo "Applying downstream patches..."
 shopt -s nullglob
-PATCHES=("$BUILDER_DIR"/patches/mihomo/*.patch)
+PATCH_CANDIDATES=("$BUILDER_DIR"/patches/mihomo/*.patch)
+if [[ -d "$BUILDER_DIR/patches/mihomo/$CHANNEL" ]]; then
+  PATCH_CANDIDATES+=("$BUILDER_DIR"/patches/mihomo/"$CHANNEL"/*.patch)
+fi
+
+declare -A SEEN_PATCH_NAMES=()
+PATCHES=()
+while IFS= read -r -d '' patch; do
+  patch_name="$(basename "$patch")"
+  if [[ -n "${SEEN_PATCH_NAMES[$patch_name]:-}" ]]; then
+    fail "Duplicate patch filename across common and $CHANNEL directories: $patch_name"
+  fi
+  SEEN_PATCH_NAMES["$patch_name"]=1
+  PATCHES+=("$patch")
+done < <(
+  for patch in "${PATCH_CANDIDATES[@]}"; do
+    printf '%s\t%s\0' "$(basename "$patch")" "$patch"
+  done | LC_ALL=C sort -z -t $'\t' -k1,1 | cut -z -f2-
+)
 
 for patch in "${PATCHES[@]}"; do
-  echo "  -> $(basename "$patch")"
+  patch_rel="${patch#"$BUILDER_DIR"/patches/}"
+  echo "  -> $patch_rel"
   git -C "$SOURCE_DIR" apply --check "$patch"
   git -C "$SOURCE_DIR" apply "$patch"
 done
@@ -269,7 +288,9 @@ implementations using build tags and provide explicit disabled-feature errors.
 Inbound implementations are also excluded where those protocols provide them.
 The original implementation files remain in the source. Hysteria 2 and ordinary
 Shadowsocks and Snell remain available. HTTP /debug endpoints are excluded while
-ordinary logging, the REST API, and the UI remain available. Every target has a single
+ordinary logging, the REST API, and the UI remain available. Rule bundle (\`BundleMRS.7z\`)
+extraction and the \`mihomo yq\` CLI subcommand (where present upstream) are
+excluded via build tags (\`no_rule_bundle\`, \`no_yq\`). Every target has a single
 build without gVisor; the MIP stack is preserved. These changes append the
 \`-slim\` runtime version suffix, disable the core self-update API, and prevent the
 temporary upstream workflow from publishing releases or container images.
@@ -282,9 +303,9 @@ GET /connections/count returns the active connection count without creating a
 full snapshot. WebSocket requests stream the same count with a configurable
 interval under the existing API authentication.
 
-Proxy providers skip nodes using protocols excluded from this build and emit a
-warning. Other configuration errors remain fatal; updates with no usable nodes
-do not replace the previous provider list.
+Proxy providers skip invalid or build-excluded proxy entries and emit a
+warning. Provider override and schema errors remain fatal; updates with no
+usable nodes do not replace the previous provider list.
 
 SOCKS5 supports opt-in resolve-destination for TCP through the existing core DNS
 resolver. UDP retains its existing local-resolution behavior, and DNS transports
@@ -304,12 +325,14 @@ Rejected configuration reloads with a different fake-IP range preserve active
 mappings. WireGuard replacements wait for the previous device to close, including
 during overlapping reloads.
 
-Providers refresh overdue caches once at startup and apply backoff after failed
-downloads or cache writes. HTTP 401, 404, 410, and 429 set the next automatic
-retry to half the provider interval, rounded up to whole seconds. Other retry
-delays triple with successive failures and are capped at the provider interval.
-Responses exceeding \`size-limit\` are rejected from Content-Length before reading
-the body or before parsing or cache replacement.
+Providers refresh overdue caches once at startup without delay, add 0% to 5%
+random jitter to scheduled proxy- and rule-provider refresh intervals (including
+non-overdue startup waits) and failure backoff delays, and apply backoff after
+failed downloads or cache writes. HTTP 401, 404, 410, and 429 keep an exact next
+automatic retry deadline at half the provider interval, rounded up to whole
+seconds. Other retry delays triple with successive failures and are capped at the
+provider interval. Responses exceeding \`size-limit\` are rejected from
+Content-Length before reading the body or before parsing or cache replacement.
 
 GeoIP and GeoSite .dat validation accepts custom databases without the CN
 category. The updater decodes replacements before saving them, keeps periodic
@@ -333,6 +356,11 @@ are printed at INFO at every log level. The TLS controller loads client CA and
 ECH settings before opening its listener. DEBUG formatting is skipped when both
 standard output and controller log subscribers filter it out.
 
+Share-link conversion normalizes Xray's \`raw\` transport to \`tcp\` across
+VLESS, VMess (AEAD URI and legacy base64 JSON), and Trojan, enabling
+\`headerType=http\` handling on \`raw\` VLESS and VMess links while keeping
+omitted Trojan \`network\` fields unset.
+
 This modified source is distributed under GPL-3.0. See \`LICENSE\` for the full
 license text. Original copyright and license notices remain in effect.
 
@@ -342,20 +370,36 @@ in both HTTP client implementations of the pinned HTTP library. XHTTP HTTP/2
 transports coalesce concurrent cold or stalled dials per address with
 TCP-progress and backup-dial timers so \`reuse-settings\` \`max-connections\`
 bounds underlying sockets as well as HTTP transports. uTLS uses one Chrome
-155-based ClientHello for IDs 155, 156, 157, and 158, with \`HelloChrome_158\`
-as the default. It advertises \`trust_anchors\`. \`HelloEdge_157\` uses that
-Chrome spec with \`trust_anchors\` removed.
-Firefox IDs 156, 160, and 161 share one profile with a uniformly random
-GREASE ECH encapsulated key, and \`HelloFirefox_161\` is the default.
-\`HelloIOS_26\` uses the existing \`HelloSafari_26_3\` preset. uTLS keeps the
-private keys for secondary classical shares and shuffles movable Chrome TLS
-extensions uniformly via \`crypto/rand\`. The initial profile comparisons
-used bogdanfinn/tls-client and bogdanfinn/utls.
+155-based ClientHello for IDs 155 through 159, with \`HelloChrome_159\`
+as the default. It advertises \`trust_anchors\`. \`HelloEdge_157\` and
+\`HelloEdge_158\` use that Chrome spec with \`trust_anchors\` removed, with
+\`HelloEdge_158\` as the default.
+Firefox IDs 156, 160, 161, and 162 share one profile with a uniformly random
+GREASE ECH encapsulated key, and \`HelloFirefox_162\` is the default.
+\`HelloIOS_26\` uses the existing \`HelloSafari_26_3\` preset. The \`random\` uTLS
+fingerprint pool selects Chrome (65%), Safari (20%), Edge (10%), or Firefox (5%).
+uTLS keeps the private keys for secondary classical shares, shuffles movable Chrome TLS
+extensions uniformly via \`crypto/rand\`, and incorporates targeted uTLS fixes
+and Go 1.26/1.27 stdlib cleanups for ECH error restoration/PSK/padding/skip
+handling, empty-dnsName session chain checks with \`InsecureSkipTimeVerify\`,
+compressed certificate trailing-byte validation, \`handleKeyUpdate\` locking and
+\`retryCount\` resets, \`X509KeyPair\` \`cert.Leaf\`,
+\`ConnectionState.LocalCertificate\`, Go 1.21+ allocation-free \`readAtLeast\`
+record buffering, \`verifyHandshakeSignature\` hash availability,
+\`supportsCurve\` filtering of unimplemented \`CurvePreferences\`,
+\`KeyLogWriter\` error wrapping, PKCS#8-first \`parsePrivateKey\`, disabled
+RSA-kex/3DES cipher suites (retaining \`TLS_RSA_WITH_AES_128_CBC_SHA256\`), and
+TLS 1.2 default server \`MinVersion\`.
+The initial profile comparisons used bogdanfinn/tls-client and bogdanfinn/utls.
 
 Default builds use MetaCubeX Go 1.27. Chrome and Edge advertise their ML-DSA
-signature scheme IDs on all supported Go versions. TLS 1.3 handshakes that
-negotiate ML-DSA authentication require Go 1.27 or later. The Firefox
-profile advertises ECDSA and RSA signature schemes.
+signature scheme IDs on all supported Go versions, while standard TLS connections
+gate ML-DSA in both \`signature_algorithms\` and \`signature_algorithms_cert\` on
+TLS 1.3 \`MaxVersion\`. Client and \`utls.Server\` TLS 1.3 handshakes with ML-DSA
+authentication require Go 1.27 or later and explicitly reject ML-DSA server/mTLS
+certificates and \`ServerKeyExchange\` schemes below TLS 1.3; \`generate_cert.go\`
+adds \`--mldsa\`. The Firefox profile advertises ECDSA and RSA signature
+schemes.
 EOF
 
 git -C "$SOURCE_DIR" add -A
@@ -540,14 +584,15 @@ fi
   echo "- TrustTunnel, Hysteria 1, ShadowQUIC, OpenVPN, and ShadowsocksR are disabled, including their inbounds where provided."
   echo "- Hysteria 2, ordinary Shadowsocks, Snell, and static TCP/UDP tunnels remain available."
   echo "- HTTP /debug endpoints (pprof, vars, and manual GC) are excluded; ordinary logging, the API, and UI remain available."
+  echo "- Rule bundle (\`BundleMRS.7z\`) extraction is excluded (\`no_rule_bundle\`), falling back to regular rule-provider sources; on Alpha, the \`mihomo yq\` CLI subcommand is also excluded (\`no_yq\`)."
   echo "- All targets are built without gVisor; the MIP stack remains available."
   echo "- TUN accepts mips (default) and system; gvisor/mixed are removed from the TUN stack mapping. HTTP/SOCKS mixed listeners remain available."
   echo "- Core self-update is disabled; UI and GEO database updates remain available."
   echo "- HTTP and WebSocket \`/connections/count\` provide the active connection count without full snapshots."
   echo "- SOCKS5 supports optional \`resolve-destination: true\` through the existing core DNS resolver."
-  echo "- Proxy providers skip build-disabled protocols with a warning; other parse errors remain fatal and empty updates preserve the previous list."
+  echo "- Proxy providers skip invalid or build-disabled proxy entries with a warning; provider override and schema errors remain fatal and empty updates preserve the previous list."
   echo "- MRS loading reuses binary-reader buffers and uses synchronous zstd decoding to reduce temporary allocations (upstream PR #3423, with downstream tests)."
-  echo "- Overdue provider refreshes run once at startup. HTTP 401, 404, 410, and 429 defer automatic retries by half the configured interval, rounded up to whole seconds. Other retry delays triple up to the interval."
+  echo "- Overdue provider refreshes run once at startup, while scheduled proxy- and rule-provider refreshes and backoff retries add 0% to 5% random jitter. HTTP 401, 404, 410, and 429 keep an exact automatic retry deadline at half the configured interval, rounded up to whole seconds; other retry delays triple up to the interval."
   echo "- Provider downloads that exceed \`size-limit\` are rejected from Content-Length before reading the body or before parsing, preserving the previous cache."
   echo "- GeoIP and GeoSite .dat validation accepts custom databases without the CN category and decodes updates before saving them."
   echo "- MMDB path discovery preserves \`GeoIP.dat\` as the GeoIP DAT filename (upstream PR #3275, with downstream tests)."
@@ -561,13 +606,14 @@ fi
   echo "- UI archive downloads require HTTP 2xx status codes, enforce a 48 MiB archive limit, and limit extraction to 10,000 entries."
   echo "- The periodic GEO updater keeps running after failed startup checks/updates (retrying after half the interval on failures), and initial geodata downloads verify HTTP 2xx status codes before creating the target file."
   echo "- XHTTP HTTP/2 transports coalesce concurrent cold or stalled dials per address with TCP-progress and backup-dial timers so \`reuse-settings\` \`max-connections\` bounds underlying sockets as well as HTTP transports."
-  echo "- Default uTLS profiles select Chrome 158 (shared Chrome 155-based spec), Edge 157 (Chrome spec with \`trust_anchors\` removed), Firefox 161 (shared with Firefox 156 and 160), and iOS 26 (Safari 26.3 preset). uTLS keeps the private keys for secondary classical shares and uniformly shuffles movable Chrome extensions."
-  echo "- Default builds use MetaCubeX Go 1.27. Chrome and Edge advertise ML-DSA on all supported Go versions. TLS 1.3 handshakes that negotiate ML-DSA authentication require Go 1.27 or later."
+  echo "- Share-link conversion normalizes Xray's \`raw\` transport to \`tcp\` across VLESS, VMess (AEAD URI and legacy base64 JSON), and Trojan, enabling \`headerType=http\` handling on \`raw\` VLESS and VMess links while keeping omitted Trojan \`network\` fields unset."
+  echo "- Default uTLS profiles select Chrome 159 (shared Chrome 155-based spec), Edge 158 (shared with Edge 157, Chrome spec with \`trust_anchors\` removed), Firefox 162 (shared with Firefox 156, 160, and 161), and iOS 26 (Safari 26.3 preset); the \`random\` fingerprint pool selects Chrome (65%), Safari (20%), Edge (10%), or Firefox (5%). uTLS keeps the private keys for secondary classical shares, uniformly shuffles movable Chrome extensions, and includes targeted fixes and Go 1.26/1.27 stdlib cleanups for ECH error/PSK/padding/skip handling, resumption chain verification (\`InsecureSkipTimeVerify\` and empty \`dnsName\`), compressed certificate validation, \`handleKeyUpdate\`/\`retryCount\`, \`X509KeyPair\` \`cert.Leaf\`, \`ConnectionState.LocalCertificate\`, allocation-free Go 1.21+ \`readAtLeast\`, \`verifyHandshakeSignature\` hash availability, \`supportsCurve\`, \`KeyLogWriter\` error wrapping, PKCS#8-first \`parsePrivateKey\`, disabled RSA-kex/3DES cipher suites (retaining \`TLS_RSA_WITH_AES_128_CBC_SHA256\`), and TLS 1.2 default server \`MinVersion\`."
+  echo "- Default builds use MetaCubeX Go 1.27. Chrome and Edge advertise ML-DSA on all supported Go versions, while standard TLS connections gate ML-DSA in both \`signature_algorithms\` and \`signature_algorithms_cert\` on TLS 1.3 \`MaxVersion\`. Client and \`utls.Server\` TLS 1.3 handshakes with ML-DSA authentication require Go 1.27 or later and explicitly reject ML-DSA server/mTLS certificates and \`ServerKeyExchange\` schemes below TLS 1.3; \`generate_cert.go\` adds \`--mldsa\`."
   echo "- The runtime version carries the \`-slim\` suffix."
   echo
   echo "### Build profile"
   echo
-  echo "- Single build without gVisor: \`no_easytier,no_tailscale,no_zerotier,no_trusttunnel,no_hysteria1,no_shadowquic,no_openvpn,no_shadowsocksr,no_debug_http\`"
+  echo "- Single build without gVisor: \`no_easytier,no_tailscale,no_zerotier,no_trusttunnel,no_hysteria1,no_shadowquic,no_openvpn,no_shadowsocksr,no_debug_http,no_rule_bundle,no_yq\`"
   echo
   echo "### Source and dependencies"
   echo

@@ -1,0 +1,444 @@
+Triple provider backoff delays and add 0-5% refresh jitter.
+
+Doubling kept retries frequent during a persistent failure. Tripling
+spaces them farther apart (30, 90 and 270 seconds with a ten-second base),
+capped at the configured provider interval.
+
+Also add 0% to +5% random jitter via randv2 to scheduled Fetcher refresh
+intervals (including non-overdue startup waits) and tripled backoff delays
+so proxy- and rule-provider refreshes spread across providers and clients
+without firing earlier than configured. Keep overdue startup refreshes
+immediate (0034) and HTTP 401/404/410/429 retry deadlines exact (0036) so
+logged retry timestamps remain accurate.
+
+diff --git a/component/resource/fetcher.go b/component/resource/fetcher.go
+index bf1d450..e6a2a63 100644
+--- a/component/resource/fetcher.go
++++ b/component/resource/fetcher.go
+@@ -5,6 +5,7 @@ import (
+ 	"errors"
+ 	"io"
+ 	"io/fs"
++	"math"
+ 	"os"
+ 	"sync"
+ 	"sync/atomic"
+@@ -16,9 +17,12 @@ import (
+ 	"github.com/metacubex/mihomo/log"
+ 
+ 	"github.com/metacubex/fswatch"
++	"github.com/metacubex/randv2"
+ 	"github.com/samber/lo"
+ )
+ 
++const providerRefreshJitter = 0.05
++
+ type Parser[V any] func([]byte) (V, error)
+ type BundleFile func() (fs.File, error)
+ 
+@@ -47,6 +51,7 @@ type Fetcher[V any] struct {
+ 	loadBufMutex sync.Mutex
+ 	backoff      slowdown.Backoff
+ 	retryUntil   atomic.Pointer[providerRetryError]
++	jitterFloat  func() float64
+ }
+ 
+ func (f *Fetcher[V]) Name() string {
+@@ -172,6 +177,31 @@ func (f *Fetcher[V]) intervalWithRetry(interval time.Duration) time.Duration {
+ 	return interval
+ }
+ 
++func (f *Fetcher[V]) jitterDuration(d time.Duration) time.Duration {
++	if d <= 0 {
++		return d
++	}
++	sample := randv2.Float64
++	if f.jitterFloat != nil {
++		sample = f.jitterFloat
++	}
++	fraction := sample()
++	if fraction <= 0 {
++		return d
++	}
++	if fraction > 1 {
++		fraction = 1
++	}
++	extra := time.Duration(float64(d) * providerRefreshJitter * fraction)
++	if extra <= 0 {
++		return d
++	}
++	if math.MaxInt64-d < extra {
++		return math.MaxInt64
++	}
++	return d + extra
++}
++
+ func (f *Fetcher[V]) SideUpdate(buf []byte) (V, bool, error) {
+ 	return f.loadBuf(buf, utils.MakeHash(buf), true)
+ }
+@@ -224,7 +254,7 @@ func (f *Fetcher[V]) Close() error {
+ 	return nil
+ }
+ 
+-func (f *Fetcher[V]) pullLoop(forceUpdate bool) {
++func (f *Fetcher[V]) initialDelay(forceUpdate bool) time.Duration {
+ 	initialInterval := f.interval - time.Since(f.updatedAt)
+ 	if initialInterval > f.interval {
+ 		initialInterval = f.interval
+@@ -237,7 +267,21 @@ func (f *Fetcher[V]) pullLoop(forceUpdate bool) {
+ 		initialInterval = f.backoff.ForAttempt(attempt)
+ 	}
+ 
+-	timer := time.NewTimer(f.intervalWithRetry(initialInterval))
++	return f.intervalWithRetry(f.jitterDuration(initialInterval))
++}
++
++func (f *Fetcher[V]) retryOrNextDelay() time.Duration {
++	interval := f.interval
++	if attempt := f.backoff.Attempt(); attempt > 0 { // f.Update() was failed, decrease the interval from backoff to achieve fast retry
++		if duration := f.backoff.ForAttempt(attempt); duration < interval {
++			interval = duration
++		}
++	}
++	return f.intervalWithRetry(f.jitterDuration(interval))
++}
++
++func (f *Fetcher[V]) pullLoop(forceUpdate bool) {
++	timer := time.NewTimer(f.initialDelay(forceUpdate))
+ 	defer timer.Stop()
+ 	for {
+ 		select {
+@@ -247,13 +291,7 @@ func (f *Fetcher[V]) pullLoop(forceUpdate bool) {
+ 				continue
+ 			}
+ 			f.updateWithLog()
+-			interval := f.interval
+-			if attempt := f.backoff.Attempt(); attempt > 0 { // f.Update() was failed, decrease the interval from backoff to achieve fast retry
+-				if duration := f.backoff.ForAttempt(attempt); duration < interval {
+-					interval = duration
+-				}
+-			}
+-			timer.Reset(f.intervalWithRetry(interval))
++			timer.Reset(f.retryOrNextDelay())
+ 		case <-f.ctx.Done():
+ 			return
+ 		}
+@@ -316,7 +354,7 @@ func NewFetcher[V any](name string, interval time.Duration, vehicle P.Vehicle, b
+ 		onUpdate:   onUpdate,
+ 		interval:   interval,
+ 		backoff: slowdown.Backoff{
+-			Factor: 2,
++			Factor: 3,
+ 			Jitter: false,
+ 			Min:    minBackoff,
+ 			Max:    interval,
+diff --git a/component/resource/fetcher_backoff_test.go b/component/resource/fetcher_backoff_test.go
+new file mode 100644
+index 0000000..1606ffd
+--- /dev/null
++++ b/component/resource/fetcher_backoff_test.go
+@@ -0,0 +1,20 @@
++package resource
++
++import (
++	"testing"
++	"time"
++)
++
++func TestProviderBackoffTriplesUntilInterval(t *testing.T) {
++	const interval = 5 * time.Minute
++	fetcher := NewFetcher[string](t.Name(), interval, nil, nil, nil, nil)
++	defer fetcher.Close()
++
++	for _, want := range []time.Duration{30 * time.Second, 90 * time.Second, 270 * time.Second, interval, interval} {
++		fetcher.backoff.AddAttempt()
++		attempt := fetcher.backoff.Attempt()
++		if got := fetcher.backoff.ForAttempt(attempt); got != want {
++			t.Fatalf("backoff after %v failures = %v, want %v", attempt, got, want)
++		}
++	}
++}
+diff --git a/component/resource/fetcher_jitter_test.go b/component/resource/fetcher_jitter_test.go
+new file mode 100644
+index 0000000..f2ae769
+--- /dev/null
++++ b/component/resource/fetcher_jitter_test.go
+@@ -0,0 +1,278 @@
++package resource
++
++import (
++	"context"
++	"math"
++	"os"
++	"path/filepath"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/common/utils"
++	P "github.com/metacubex/mihomo/constant/provider"
++)
++
++type jitterTestVehicle struct {
++	path   string
++	readFn func(ctx context.Context, oldHash utils.HashType) ([]byte, utils.HashType, error)
++}
++
++func (v *jitterTestVehicle) Read(ctx context.Context, oldHash utils.HashType) ([]byte, utils.HashType, error) {
++	return v.readFn(ctx, oldHash)
++}
++
++func (v *jitterTestVehicle) Write(buf []byte) error {
++	return os.WriteFile(v.path, buf, 0o600)
++}
++
++func (v *jitterTestVehicle) Path() string      { return v.path }
++func (*jitterTestVehicle) Url() string         { return "https://example.com/provider.yaml" }
++func (*jitterTestVehicle) Proxy() string       { return "" }
++func (*jitterTestVehicle) Type() P.VehicleType { return P.HTTP }
++
++func newJitterTestFetcher(t *testing.T, interval time.Duration, readFn func(context.Context, utils.HashType) ([]byte, utils.HashType, error)) *Fetcher[string] {
++	t.Helper()
++
++	vehicle := &jitterTestVehicle{
++		path:   filepath.Join(t.TempDir(), "provider"),
++		readFn: readFn,
++	}
++	fetcher := NewFetcher(t.Name(), interval, vehicle, nil, func(buf []byte) (string, error) {
++		return string(buf), nil
++	}, nil)
++	t.Cleanup(func() { _ = fetcher.Close() })
++	return fetcher
++}
++
++func TestProviderJitterDurationBounds(t *testing.T) {
++	fetcher := newJitterTestFetcher(t, time.Hour, nil)
++
++	fetcher.jitterFloat = func() float64 { return 1 }
++	for _, d := range []time.Duration{-time.Second, 0} {
++		if got := fetcher.jitterDuration(d); got != d {
++			t.Fatalf("jitterDuration(%v) = %v, want %v", d, got, d)
++		}
++	}
++
++	for _, tc := range []struct {
++		name   string
++		d      time.Duration
++		sample float64
++		want   time.Duration
++	}{
++		{name: "negative sample clamps to base", d: time.Hour, sample: -0.5, want: time.Hour},
++		{name: "zero sample keeps base", d: time.Hour, sample: 0, want: time.Hour},
++		{name: "half sample adds 2.5 percent", d: time.Hour, sample: 0.5, want: time.Hour + 90*time.Second},
++		{name: "full sample on 30s backoff", d: 30 * time.Second, sample: 1, want: 31500 * time.Millisecond},
++		{name: "full sample on 90s backoff", d: 90 * time.Second, sample: 1, want: 94500 * time.Millisecond},
++		{name: "full sample on 270s backoff", d: 270 * time.Second, sample: 1, want: 283500 * time.Millisecond},
++		{name: "full sample on 1h interval", d: time.Hour, sample: 1, want: 63 * time.Minute},
++		{name: "full sample on 24h interval", d: 24 * time.Hour, sample: 1, want: 24*time.Hour + 72*time.Minute},
++		{name: "above one clamps to 5 percent", d: time.Hour, sample: 2, want: 63 * time.Minute},
++		{name: "overflow clamps to MaxInt64", d: time.Duration(math.MaxInt64), sample: 1, want: time.Duration(math.MaxInt64)},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			fetcher.jitterFloat = func() float64 { return tc.sample }
++			if got := fetcher.jitterDuration(tc.d); got != tc.want {
++				t.Fatalf("jitterDuration(%v) with sample %v = %v, want %v", tc.d, tc.sample, got, tc.want)
++			}
++		})
++	}
++
++	fetcher.jitterFloat = nil
++	const maxAllowed = time.Hour + 3*time.Minute
++	seen := make(map[time.Duration]struct{})
++	for i := 0; i < 128; i++ {
++		got := fetcher.jitterDuration(time.Hour)
++		if got < time.Hour || got > maxAllowed {
++			t.Fatalf("default jitterDuration(1h) = %v, want in [%v, %v]", got, time.Hour, maxAllowed)
++		}
++		seen[got] = struct{}{}
++	}
++	if len(seen) < 2 {
++		t.Fatalf("expected default jitter to vary across samples, got %d unique value(s)", len(seen))
++	}
++}
++
++func TestProviderPullDelaysWithJitter(t *testing.T) {
++	t.Run("overdue startup is not delayed", func(t *testing.T) {
++		fetcher := newJitterTestFetcher(t, time.Hour, nil)
++		fetcher.jitterFloat = func() float64 { return 1 }
++		fetcher.updatedAt = time.Now().Add(-2 * time.Hour)
++
++		if got := fetcher.initialDelay(true); got != 0 {
++			t.Fatalf("initialDelay(true) = %v, want 0", got)
++		}
++	})
++
++	t.Run("fresh cache startup applies 0..5 percent jitter", func(t *testing.T) {
++		fetcher := newJitterTestFetcher(t, time.Hour, nil)
++		fetcher.updatedAt = time.Now().Add(-20 * time.Minute)
++
++		fetcher.jitterFloat = func() float64 { return 0 }
++		base := fetcher.initialDelay(false)
++		if base <= 39*time.Minute || base > 40*time.Minute {
++			t.Fatalf("remaining initialDelay = %v, expected around 40m", base)
++		}
++
++		fetcher.jitterFloat = func() float64 { return 1 }
++		jittered := fetcher.initialDelay(false)
++		wantMin := base + time.Duration(float64(base)*0.049)
++		wantMax := base + time.Duration(float64(base)*0.05) + time.Millisecond
++		if jittered < wantMin || jittered > wantMax {
++			t.Fatalf("jittered initialDelay = %v, want in [%v, %v]", jittered, wantMin, wantMax)
++		}
++	})
++
++	t.Run("cold-start failure backoff gets 0..5 percent jitter", func(t *testing.T) {
++		fetcher := newJitterTestFetcher(t, 5*time.Minute, nil)
++		fetcher.jitterFloat = func() float64 { return 1 }
++		fetcher.backoff.AddAttempt()
++
++		if got, want := fetcher.initialDelay(false), 31500*time.Millisecond; got != want {
++			t.Fatalf("initialDelay(false) after failed cold start = %v, want %v", got, want)
++		}
++	})
++
++	t.Run("periodic interval and tripled backoff apply 0..5 percent jitter", func(t *testing.T) {
++		fetcher := newJitterTestFetcher(t, 5*time.Minute, nil)
++
++		fetcher.jitterFloat = func() float64 { return 0 }
++		if got := fetcher.retryOrNextDelay(); got != 5*time.Minute {
++			t.Fatalf("base periodic delay = %v, want 5m", got)
++		}
++
++		fetcher.jitterFloat = func() float64 { return 1 }
++		if got := fetcher.retryOrNextDelay(); got != 5*time.Minute+15*time.Second {
++			t.Fatalf("jittered periodic delay = %v, want 5m15s", got)
++		}
++
++		for i, want := range []time.Duration{
++			31500 * time.Millisecond,
++			94500 * time.Millisecond,
++			283500 * time.Millisecond,
++			5*time.Minute + 15*time.Second,
++		} {
++			fetcher.backoff.AddAttempt()
++			if got := fetcher.retryOrNextDelay(); got != want {
++				t.Fatalf("attempt %d delay = %v, want %v", i+1, got, want)
++			}
++		}
++	})
++
++	t.Run("401/404/410/429 cooldown remains exact without jitter", func(t *testing.T) {
++		fetcher := newJitterTestFetcher(t, 100*time.Second, func(context.Context, utils.HashType) ([]byte, utils.HashType, error) {
++			return nil, utils.HashType{}, intervalStatusError("429 Too Many Requests")
++		})
++		fetcher.jitterFloat = func() float64 { return 1 }
++
++		if _, _, err := fetcher.Update(); err == nil {
++			t.Fatal("expected HTTP 429 cooldown error")
++		}
++		for name, got := range map[string]time.Duration{
++			"initialDelay":  fetcher.initialDelay(false),
++			"retryOrNext":   fetcher.retryOrNextDelay(),
++			"intervalWith0": fetcher.intervalWithRetry(0),
++		} {
++			if got <= 49*time.Second || got > 50*time.Second {
++				t.Fatalf("%s during 429 cooldown = %v, want in (49s, 50s]", name, got)
++			}
++		}
++	})
++}
++
++func TestProviderPullLoopAppliesJitterOnFreshStartupAndRefresh(t *testing.T) {
++	const interval = 300 * time.Millisecond
++
++	requests := make(chan time.Time, 4)
++	fetcher := newJitterTestFetcher(t, interval, func(context.Context, utils.HashType) ([]byte, utils.HashType, error) {
++		select {
++		case requests <- time.Now():
++		default:
++		}
++		payload := []byte("fresh")
++		return payload, utils.MakeHash(payload), nil
++	})
++
++	var jitterCalls atomic.Int32
++	fetcher.jitterFloat = func() float64 {
++		jitterCalls.Add(1)
++		return 1
++	}
++
++	cachePath := fetcher.Vehicle().Path()
++	if err := os.WriteFile(cachePath, []byte("cached"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	freshPast := time.Now().Add(-150 * time.Millisecond)
++	if err := os.Chtimes(cachePath, freshPast, freshPast); err != nil {
++		t.Fatal(err)
++	}
++
++	start := time.Now()
++	val, err := fetcher.Initial()
++	if err != nil || val != "cached" {
++		t.Fatalf("Initial() = (%q, %v), want (%q, nil)", val, err, "cached")
++	}
++
++	first := waitForProviderRequest(t, requests)
++	second := waitForProviderRequest(t, requests)
++
++	if sinceStart := first.Sub(start); sinceStart < 140*time.Millisecond {
++		t.Fatalf("first scheduled refresh fired after %v, expected at least 140ms", sinceStart)
++	}
++	if between := second.Sub(first); between < interval {
++		t.Fatalf("second scheduled refresh fired after %v, want at least %v", between, interval)
++	}
++	if calls := jitterCalls.Load(); calls < 2 {
++		t.Fatalf("jitter calls = %d, want at least 2 (startup and periodic reset)", calls)
++	}
++}
++
++func TestProviderPullLoopCooldownReschedulesWithoutJitter(t *testing.T) {
++	const interval = 120 * time.Millisecond
++
++	var jitterCalls atomic.Int32
++	var callsAtRead atomic.Int32
++	requests := make(chan time.Time, 2)
++	fetcher := newJitterTestFetcher(t, interval, func(context.Context, utils.HashType) ([]byte, utils.HashType, error) {
++		callsAtRead.Store(jitterCalls.Load())
++		select {
++		case requests <- time.Now():
++		default:
++		}
++		payload := []byte("fresh")
++		return payload, utils.MakeHash(payload), nil
++	})
++
++	fetcher.jitterFloat = func() float64 {
++		jitterCalls.Add(1)
++		return 1
++	}
++
++	cachePath := fetcher.Vehicle().Path()
++	if err := os.WriteFile(cachePath, []byte("cached"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++
++	cooldown := 280 * time.Millisecond
++	val, err := fetcher.Initial()
++	if err != nil || val != "cached" {
++		t.Fatalf("Initial() = (%q, %v), want (%q, nil)", val, err, "cached")
++	}
++
++	cooldownUntil := time.Now().Add(cooldown)
++	fetcher.rememberRetry(&providerRetryError{
++		status: "429 Too Many Requests",
++		until:  cooldownUntil,
++	})
++
++	reqAt := waitForProviderRequest(t, requests)
++	if reqAt.Before(cooldownUntil.Add(-10 * time.Millisecond)) {
++		t.Fatalf("pullLoop fired at %v before cooldown deadline %v", reqAt, cooldownUntil)
++	}
++	if got := callsAtRead.Load(); got != 1 {
++		t.Fatalf("jitter calls before first post-cooldown pull = %d, want 1", got)
++	}
++}

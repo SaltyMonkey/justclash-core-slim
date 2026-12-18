@@ -1,16 +1,16 @@
-Add Firefox 156, 160, and 161 ClientHello profiles
+Add Firefox 156, 160, 161, and 162 ClientHello profiles
 
 This patch targets MetaCubeX/utls v1.9.0-alpha.1 in this series.
 
-Use the same fresh ClientHello spec for these three IDs and set
-HelloFirefox_Auto to HelloFirefox_161. Compared with Firefox 148, the new
+Use the same fresh ClientHello spec for these four IDs and set
+HelloFirefox_Auto to HelloFirefox_162. Compared with Firefox 148, the new
 spec drops ECDSA-CBC suites and FFDHE groups, adds an empty session_ticket
 and psk_dhe_ke, and sends a 240-byte GREASE ECH payload with a uniformly
 random 32-byte enc field.
 
 Checked locally against live ClientHello captures from Mozilla Firefox
-161.0 on Windows and compared with the Firefox 156 and 160 reference
-captures.
+161.0 and 162.0.1 on Windows and compared with the Firefox 156 and 160
+reference captures.
 
 Sources
 - Initial profile comparisons used Firefox 148 in bogdanfinn/tls-client and
@@ -24,7 +24,7 @@ Sources
   https://github.com/legiz-ru/prizrak-utls/commit/29a80f96
 
 diff --git a/u_browser_profiles_test.go b/u_browser_profiles_test.go
-index f4a4df8..9e6d763 100644
+index cab5b7d..ff4f02f 100644
 --- a/u_browser_profiles_test.go
 +++ b/u_browser_profiles_test.go
 @@ -2,11 +2,14 @@ package tls
@@ -42,26 +42,26 @@ index f4a4df8..9e6d763 100644
  )
  
  func buildTestClientHelloWithRand(t *testing.T, id ClientHelloID, randSource io.Reader) *UConn {
-@@ -381,3 +384,260 @@ func TestIOS26Profile(t *testing.T) {
+@@ -328,3 +331,260 @@ func TestIOS26Profile(t *testing.T) {
  		t.Fatalf("iOS 26 invariant mismatch (group=%v share=%v zlib=%v oldTLS=%v)", hasHybridGroup, hasHybridShare, hasZlib, hasOldTLS)
  	}
  }
 +
-+func TestFirefox161Profile(t *testing.T) {
-+	if HelloFirefox_Auto != HelloFirefox_161 {
-+		t.Fatalf("HelloFirefox_Auto = %s, want %s", HelloFirefox_Auto.Str(), HelloFirefox_161.Str())
++func TestFirefox162Profile(t *testing.T) {
++	if HelloFirefox_Auto != HelloFirefox_162 {
++		t.Fatalf("HelloFirefox_Auto = %s, want %s", HelloFirefox_Auto.Str(), HelloFirefox_162.Str())
 +	}
 +
-+	spec161, err := UTLSIdToSpec(HelloFirefox_161)
++	spec162, err := UTLSIdToSpec(HelloFirefox_162)
 +	if err != nil {
 +		t.Fatal(err)
 +	}
-+	for _, alias := range []ClientHelloID{HelloFirefox_156, HelloFirefox_160} {
++	for _, alias := range []ClientHelloID{HelloFirefox_156, HelloFirefox_160, HelloFirefox_161} {
 +		aliasSpec, err := UTLSIdToSpec(alias)
 +		if err != nil {
 +			t.Fatal(err)
 +		}
-+		assertSpecMatchesExcept(t, aliasSpec, spec161, nil)
++		assertSpecMatchesExcept(t, aliasSpec, spec162, nil)
 +	}
 +
 +	wantCiphers := []uint16{
@@ -81,8 +81,8 @@ index f4a4df8..9e6d763 100644
 +		TLS_RSA_WITH_AES_128_CBC_SHA,
 +		TLS_RSA_WITH_AES_256_CBC_SHA,
 +	}
-+	if !reflect.DeepEqual(spec161.CipherSuites, wantCiphers) {
-+		t.Fatalf("cipher suites = %x, want %x", spec161.CipherSuites, wantCiphers)
++	if !reflect.DeepEqual(spec162.CipherSuites, wantCiphers) {
++		t.Fatalf("cipher suites = %x, want %x", spec162.CipherSuites, wantCiphers)
 +	}
 +
 +	wantOrder := []reflect.Type{
@@ -104,10 +104,10 @@ index f4a4df8..9e6d763 100644
 +		reflect.TypeOf((*UtlsCompressCertExtension)(nil)),
 +		reflect.TypeOf((*GREASEEncryptedClientHelloExtension)(nil)),
 +	}
-+	if len(spec161.Extensions) != len(wantOrder) {
-+		t.Fatalf("extension count = %d, want %d", len(spec161.Extensions), len(wantOrder))
++	if len(spec162.Extensions) != len(wantOrder) {
++		t.Fatalf("extension count = %d, want %d", len(spec162.Extensions), len(wantOrder))
 +	}
-+	for i, ext := range spec161.Extensions {
++	for i, ext := range spec162.Extensions {
 +		if gotType := reflect.TypeOf(ext); gotType != wantOrder[i] {
 +			t.Fatalf("ext[%d] = %v, want %v", i, gotType, wantOrder[i])
 +		}
@@ -120,7 +120,7 @@ index f4a4df8..9e6d763 100644
 +		uconn := UClient(clientConn, &Config{
 +			ServerName:             "example.com",
 +			SessionTicketsDisabled: i%2 == 1,
-+		}, HelloFirefox_161)
++		}, HelloFirefox_162)
 +		if err := uconn.BuildHandshakeState(); err != nil {
 +			clientConn.Close()
 +			serverConn.Close()
@@ -200,7 +200,7 @@ index f4a4df8..9e6d763 100644
 +			record[4] = byte(len(raw))
 +			copy(record[5:], raw)
 +			if _, err := (&Fingerprinter{}).FingerprintClientHello(record); err != nil {
-+				t.Fatalf("Fingerprinter failed on HelloFirefox_161: %v", err)
++				t.Fatalf("Fingerprinter failed on HelloFirefox_162: %v", err)
 +			}
 +		}
 +	}
@@ -211,7 +211,7 @@ index f4a4df8..9e6d763 100644
 +		t.Fatalf("GREASE ECH AEAD diversity failed: aes=%v chacha=%v", sawAESGCM, sawChaCha)
 +	}
 +
-+	cloned := spec161.clone()
++	cloned := spec162.clone()
 +	for _, ext := range cloned.Extensions {
 +		if ech, ok := ext.(*GREASEEncryptedClientHelloExtension); ok {
 +			if !ech.UniformEncapsulatedKey {
@@ -221,7 +221,7 @@ index f4a4df8..9e6d763 100644
 +	}
 +}
 +
-+func TestFirefox161HandshakesAndSessionCache(t *testing.T) {
++func TestFirefox162HandshakesAndSessionCache(t *testing.T) {
 +	for _, curve := range []CurveID{X25519MLKEM768, X25519, CurveP256} {
 +		serverConfig := testConfig.Clone()
 +		serverConfig.CurvePreferences = []CurveID{curve}
@@ -231,7 +231,7 @@ index f4a4df8..9e6d763 100644
 +
 +		clientConn, serverConn := localPipe(t)
 +		server := Server(serverConn, serverConfig)
-+		client := UClient(clientConn, clientConfig, HelloFirefox_161)
++		client := UClient(clientConn, clientConfig, HelloFirefox_162)
 +
 +		serverErr := make(chan error, 1)
 +		go func() { serverErr <- server.Handshake() }()
@@ -266,7 +266,7 @@ index f4a4df8..9e6d763 100644
 +
 +		clientConn, serverConn := localPipe(t)
 +		server := Server(serverConn, serverConfig)
-+		client := UClient(clientConn, clientConfig, HelloFirefox_161)
++		client := UClient(clientConn, clientConfig, HelloFirefox_162)
 +		serverErr := make(chan error, 1)
 +		go func() {
 +			if err := server.Handshake(); err != nil {
@@ -312,20 +312,21 @@ index 2cf78a0..8acd2f1 100644
  
  	// The rest will will parrot given browser.
 -	HelloFirefox_Auto = HelloFirefox_148
-+	HelloFirefox_Auto = HelloFirefox_161
++	HelloFirefox_Auto = HelloFirefox_162
  	HelloFirefox_55   = ClientHelloID{helloFirefox, "55", nil, nil}
  	HelloFirefox_56   = ClientHelloID{helloFirefox, "56", nil, nil}
  	HelloFirefox_63   = ClientHelloID{helloFirefox, "63", nil, nil}
-@@ -613,6 +613,10 @@ var (
+@@ -613,6 +613,11 @@ var (
  	HelloFirefox_105  = ClientHelloID{helloFirefox, "105", nil, nil}
  	HelloFirefox_120  = ClientHelloID{helloFirefox, "120", nil, nil}
  	HelloFirefox_148  = ClientHelloID{helloFirefox, "148", nil, nil}
 +	HelloFirefox_156  = ClientHelloID{helloFirefox, "156", nil, nil}
 +	HelloFirefox_160  = ClientHelloID{helloFirefox, "160", nil, nil}
-+	// Firefox 156/160/161 share the same fresh ClientHello layout (verified against Firefox 161.0 on Windows).
++	// Firefox 156/160/161/162 share the same fresh ClientHello layout (verified against Firefox 161.0 and 162.0.1 on Windows).
 +	HelloFirefox_161 = ClientHelloID{helloFirefox, "161", nil, nil}
++	HelloFirefox_162 = ClientHelloID{helloFirefox, "162", nil, nil}
  
- 	HelloChrome_Auto        = HelloChrome_158
+ 	HelloChrome_Auto        = HelloChrome_159
  	HelloChrome_58          = ClientHelloID{helloChrome, "58", nil, nil}
 diff --git a/u_ech.go b/u_ech.go
 index 325cd41..06bdc5f 100644
@@ -365,8 +366,8 @@ index 0b463ef..b7128b0 100644
  				},
  			},
  		}, nil
-+	case HelloFirefox_156, HelloFirefox_160, HelloFirefox_161:
-+		// Firefox 156/160/161 fresh ClientHello layout: 148 without ECDSA-CBC
++	case HelloFirefox_156, HelloFirefox_160, HelloFirefox_161, HelloFirefox_162:
++		// Firefox 156/160/161/162 fresh ClientHello layout: 148 without ECDSA-CBC
 +		// suites or FFDHE groups, with empty session_ticket,
 +		// psk_key_exchange_modes (psk_dhe_ke), a 240-byte GREASE ECH payload,
 +		// and uniformly random GREASE ECH enc bytes.
@@ -502,13 +503,14 @@ diff --git a/u_parrots_test.go b/u_parrots_test.go
 index 0e19e3c..73b8bcf 100644
 --- a/u_parrots_test.go
 +++ b/u_parrots_test.go
-@@ -57,6 +57,9 @@ func newTestUConnWithIncrementingRand() *UConn {
+@@ -57,6 +57,10 @@ func newTestUConnWithIncrementingRand() *UConn {
  func fingerprintsWithHybridClassicalKeyShareReuse() []ClientHelloID {
  	return []ClientHelloID{
  		HelloFirefox_148,
 +		HelloFirefox_156,
 +		HelloFirefox_160,
 +		HelloFirefox_161,
++		HelloFirefox_162,
  	}
  }
  
@@ -517,7 +519,7 @@ index 0e19e3c..73b8bcf 100644
  	// Firefox fingerprints send key shares for X25519 and then P-256; keep
  	// private keys for all classical shares so P-256 selection succeeds.
 -	for _, helloID := range []ClientHelloID{HelloFirefox_105, HelloFirefox_120, HelloFirefox_148} {
-+	for _, helloID := range []ClientHelloID{HelloFirefox_105, HelloFirefox_120, HelloFirefox_148, HelloFirefox_156, HelloFirefox_160, HelloFirefox_161} {
++	for _, helloID := range []ClientHelloID{HelloFirefox_105, HelloFirefox_120, HelloFirefox_148, HelloFirefox_156, HelloFirefox_160, HelloFirefox_161, HelloFirefox_162} {
  		t.Run(helloID.Str(), func(t *testing.T) {
  			serverConfig := testConfig.Clone()
  			serverConfig.CurvePreferences = []CurveID{CurveP256}

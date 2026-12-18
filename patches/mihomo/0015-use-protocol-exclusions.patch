@@ -5,7 +5,7 @@ diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
    
  env:
    REGISTRY: docker.io
-+  SLIM_TAGS: no_easytier,no_tailscale,no_zerotier,no_trusttunnel,no_hysteria1,no_shadowquic,no_openvpn,no_shadowsocksr,no_debug_http,no_rule_bundle
++  SLIM_TAGS: no_easytier,no_tailscale,no_zerotier,no_trusttunnel,no_hysteria1,no_shadowquic,no_openvpn,no_shadowsocksr,no_debug_http,no_rule_bundle,no_yq
  jobs:
    build:
      runs-on: ubuntu-latest

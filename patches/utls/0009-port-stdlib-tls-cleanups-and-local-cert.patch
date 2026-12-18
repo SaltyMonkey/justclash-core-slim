@@ -1,0 +1,945 @@
+Port Go 1.26/1.27 stdlib TLS cleanups and ConnectionState.LocalCertificate
+
+This patch targets MetaCubeX/utls v1.9.0-alpha.1 after patches 0001 through 0008.
+
+- Add ConnectionState.LocalCertificate and record sent certificates in full
+  TLS 1.2/1.3 handshakes (while leaving resumed connections nil).
+- Check hashFunc.Available() in verifyHandshakeSignature.
+- Refactor Config.curvePreferences / Config.supportsCurve around
+  defaultCurveEnabled and curvePreferenceOrder (ignoring unimplemented CurveIDs),
+  and wrap KeyLogWriter errors with "tls: KeyLogWriter: %w".
+- Try x509.ParsePKCS8PrivateKey first in parsePrivateKey and wrap the PKCS#8
+  error on failure.
+- Fold rsaKexCiphers and tdesCiphers into disabledCipherSuites (retaining
+  TLS_RSA_WITH_AES_128_CBC_SHA256), default server MinVersion to TLS 1.2
+  when unset, remove dead commented GODEBUG blocks/comments, add Error()
+  interface guards, add testenv.SetGODEBUG, and align curve error wording.
+
+Source: https://github.com/Medium1992/mihomo-proxy-ros/blob/main/core_patches/utls/upstream.patch
+
+diff --git a/alert.go b/alert.go
+index 2301c06..846c7d6 100644
+--- a/alert.go
++++ b/alert.go
+@@ -12,6 +12,8 @@ import "strconv"
+ // which wraps AlertError rather than sending a TLS alert.
+ type AlertError uint8
+ 
++var _ error = AlertError(0)
++
+ func (e AlertError) Error() string {
+ 	return alert(e).String()
+ }
+diff --git a/auth.go b/auth.go
+index 2936273..65dc7be 100644
+--- a/auth.go
++++ b/auth.go
+@@ -22,6 +22,9 @@ import (
+ // verifyHandshakeSignature verifies a signature against unhashed handshake contents.
+ func verifyHandshakeSignature(sigType uint8, pubkey crypto.PublicKey, hashFunc crypto.Hash, signed, sig []byte) error {
+ 	if hashFunc != directSigning {
++		if !hashFunc.Available() {
++			return fmt.Errorf("hash function unavailable: %v", hashFunc)
++		}
+ 		h := hashFunc.New()
+ 		h.Write(signed)
+ 		signed = h.Sum(nil)
+diff --git a/cipher_suites.go b/cipher_suites.go
+index a773014..1d2b720 100644
+--- a/cipher_suites.go
++++ b/cipher_suites.go
+@@ -13,6 +13,7 @@ import (
+ 	"crypto/rc4"
+ 	"crypto/sha1"
+ 	"crypto/sha256"
++	_ "crypto/sha512" // for crypto.SHA384
+ 	"fmt"
+ 	"hash"
+ 	"runtime"
+@@ -344,25 +345,16 @@ var disabledCipherSuites = map[uint16]bool{
+ 	TLS_ECDHE_ECDSA_WITH_RC4_128_SHA: true,
+ 	TLS_ECDHE_RSA_WITH_RC4_128_SHA:   true,
+ 	TLS_RSA_WITH_RC4_128_SHA:         true,
+-}
+ 
+-// rsaKexCiphers contains the ciphers which use RSA based key exchange,
+-// which we also disable by default unless a GODEBUG is set.
+-var rsaKexCiphers = map[uint16]bool{
+-	TLS_RSA_WITH_RC4_128_SHA:        true,
++	// RSA key exchange
+ 	TLS_RSA_WITH_3DES_EDE_CBC_SHA:   true,
+ 	TLS_RSA_WITH_AES_128_CBC_SHA:    true,
+ 	TLS_RSA_WITH_AES_256_CBC_SHA:    true,
+-	TLS_RSA_WITH_AES_128_CBC_SHA256: true,
+ 	TLS_RSA_WITH_AES_128_GCM_SHA256: true,
+ 	TLS_RSA_WITH_AES_256_GCM_SHA384: true,
+-}
+ 
+-// tdesCiphers contains 3DES ciphers,
+-// which we also disable by default unless a GODEBUG is set.
+-var tdesCiphers = map[uint16]bool{
++	// 3DES
+ 	TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA: true,
+-	TLS_RSA_WITH_3DES_EDE_CBC_SHA:       true,
+ }
+ 
+ var (
+diff --git a/common.go b/common.go
+index a471ba3..6904ea7 100644
+--- a/common.go
++++ b/common.go
+@@ -342,6 +342,11 @@ type ConnectionState struct {
+ 	JLS JLSState
+ 	// JLS END
+ 
++	// LocalCertificate is the certificate chain presented to the peer, if any,
++	// during the handshake. This field is only populated for connections which
++	// are not resumed (DidResume is false).
++	LocalCertificate [][]byte
++
+ 	// ekm is a closure exposed via ExportKeyingMaterial.
+ 	ekm func(label string, context []byte, length int) ([]byte, error)
+ 
+@@ -356,10 +361,6 @@ type ConnectionState struct {
+ // Config.Renegotiation, or if the connections supports neither TLS 1.3 nor
+ // Extended Master Secret, this function will return an error.
+ //
+-// Exporting key material without Extended Master Secret or TLS 1.3 was disabled
+-// in Go 1.22 due to security issues (see the Security Considerations sections
+-// of RFC 5705 and RFC 7627), but can be re-enabled with the GODEBUG setting
+-// tlsunsafeekm=1.
+ func (cs *ConnectionState) ExportKeyingMaterial(label string, context []byte, length int) ([]byte, error) {
+ 	return cs.ekm(label, context, length)
+ }
+@@ -590,10 +591,13 @@ const (
+ // modified. A Config may be reused; the tls package will also not
+ // modify it.
+ type Config struct {
+-	// Rand provides the source of entropy for nonces and RSA blinding.
++	// Rand provides the source of entropy for the connection.
+ 	// If Rand is nil, TLS uses the cryptographic random reader in package
+-	// crypto/rand.
+-	// The Reader must be safe for use by multiple goroutines.
++	// crypto/rand. The Reader must be safe for use by multiple goroutines.
++	//
++	// Deprecated: this should be left nil in production. Not all TLS
++	// configurations are guaranteed to use Rand. Test code can use
++	// [testing/cryptotest.SetGlobalRandom] instead.
+ 	Rand io.Reader
+ 
+ 	// Time returns the current time as the number of seconds since the epoch.
+@@ -663,7 +667,7 @@ type Config struct {
+ 	// SetSessionTicketKeys is called on the returned Config, those keys will
+ 	// be used. Otherwise, the original Config keys will be used (and possibly
+ 	// rotated if they are automatically managed). WARNING: this allows session
+-	// resumtion of connections originally established with the parent (or a
++	// resumption of connections originally established with the parent (or a
+ 	// sibling) Config, which may bypass the [Config.VerifyPeerCertificate]
+ 	// value of the returned Config.
+ 	GetConfigForClient func(*ClientHelloInfo) (*Config, error)
+@@ -788,11 +792,7 @@ type Config struct {
+ 	// the list is ignored. Note that TLS 1.3 ciphersuites are not configurable.
+ 	//
+ 	// If CipherSuites is nil, a safe default list is used. The default cipher
+-	// suites might change over time. In Go 1.22 RSA key exchange based cipher
+-	// suites were removed from the default list, but can be re-added with the
+-	// GODEBUG setting tlsrsakex=1. In Go 1.23 3DES cipher suites were removed
+-	// from the default list, but can be re-added with the GODEBUG setting
+-	// tls3des=1.
++	// suites might change over time.
+ 	CipherSuites []uint16
+ 
+ 	// PreferServerCipherSuites is a legacy field and has no effect.
+@@ -857,9 +857,6 @@ type Config struct {
+ 	//
+ 	// By default, TLS 1.2 is currently used as the minimum. TLS 1.0 is the
+ 	// minimum supported by this package.
+-	//
+-	// The server-side default can be reverted to TLS 1.0 by including the value
+-	// "tls10server=1" in the GODEBUG environment variable.
+ 	MinVersion uint16
+ 
+ 	// MaxVersion contains the maximum TLS version that is acceptable.
+@@ -879,7 +876,7 @@ type Config struct {
+ 	// or use the GODEBUG=tlsmlkem=0 environment variable.
+ 	//
+ 	// From Go 1.26, the default includes the [SecP256r1MLKEM768] and
+-	// [SecP256r1MLKEM768] hybrid post-quantum key exchanges, too. To disable
++	// [SecP384r1MLKEM1024] hybrid post-quantum key exchanges, too. To disable
+ 	// them, set CurvePreferences explicitly or use either the
+ 	// GODEBUG=tlsmlkem=0 or the GODEBUG=tlssecpmlkem=0 environment variable.
+ 	CurvePreferences []CurveID
+@@ -902,7 +899,7 @@ type Config struct {
+ 	// KeyLogWriter optionally specifies a destination for TLS master secrets
+ 	// in NSS key log format that can be used to allow external programs
+ 	// such as Wireshark to decrypt TLS connections.
+-	// See https://developer.mozilla.org/en-US/docs/Mozilla/Projects/NSS/Key_Log_Format.
++	// See https://datatracker.ietf.org/doc/draft-ietf-tls-keylogfile/.
+ 	// Use of KeyLogWriter compromises security and should only be
+ 	// used for debugging.
+ 	KeyLogWriter io.Writer
+@@ -1311,8 +1308,6 @@ var supportedVersions = []uint16{
+ const roleClient = true
+ const roleServer = false
+ 
+-// var tls10server = godebug.New("tls10server") // [UTLS] unsupported
+-
+ // supportedVersions returns the list of supported TLS versions, sorted from
+ // highest to lowest (and hence also in preference order).
+ func (c *Config) supportedVersions(isClient bool) []uint16 {
+@@ -1322,15 +1317,7 @@ func (c *Config) supportedVersions(isClient bool) []uint16 {
+ 			continue
+ 		}
+ 		if (c == nil || c.MinVersion == 0) && v < VersionTLS12 {
+-			// [uTLS SECTION BEGIN]
+-			// Disable unsupported godebug package
+-			// if isClient || tls10server.Value() != "1" {
+-			// 	continue
+-			// }
+-			if isClient {
+-				continue
+-			}
+-			// [uTLS SECTION END]
++			continue
+ 		}
+ 		if isClient && c.EncryptedClientHelloConfigList != nil && v < VersionTLS13 {
+ 			continue
+@@ -1369,25 +1356,32 @@ func supportedVersionsFromMax(maxVersion uint16) []uint16 {
+ }
+ 
+ func (c *Config) curvePreferences(version uint16) []CurveID {
+-	curvePreferences := defaultCurvePreferences()
+-	if fips140tls.Required() {
+-		curvePreferences = slices.DeleteFunc(curvePreferences, func(x CurveID) bool {
+-			return !slices.Contains(allowedCurvePreferencesFIPS, x)
+-		})
+-	}
++	return slices.DeleteFunc(curvePreferenceOrder(), func(x CurveID) bool {
++		return !c.supportsCurve(version, x)
++	})
++}
++
++func (c *Config) supportsCurve(version uint16, x CurveID) bool {
+ 	if c != nil && len(c.CurvePreferences) != 0 {
+-		curvePreferences = slices.DeleteFunc(curvePreferences, func(x CurveID) bool {
+-			return !slices.Contains(c.CurvePreferences, x)
+-		})
++		if !slices.Contains(c.CurvePreferences, x) {
++			return false
++		}
++		// Ignore unimplemented entries in c.CurvePreferences.
++		if !slices.Contains(curvePreferenceOrder(), x) {
++			return false
++		}
++	} else {
++		if !defaultCurveEnabled(x) {
++			return false
++		}
+ 	}
+-	if version < VersionTLS13 {
+-		curvePreferences = slices.DeleteFunc(curvePreferences, isTLS13OnlyKeyExchange)
++	if fips140tls.Required() && !slices.Contains(allowedCurvePreferencesFIPS, x) {
++		return false
+ 	}
+-	return curvePreferences
+-}
+-
+-func (c *Config) supportsCurve(version uint16, curve CurveID) bool {
+-	return slices.Contains(c.curvePreferences(version), curve)
++	if version < VersionTLS13 && isTLS13OnlyKeyExchange(x) {
++		return false
++	}
++	return true
+ }
+ 
+ // mutualVersion returns the protocol version to use given the advertised
+@@ -1700,7 +1694,10 @@ func (c *Config) writeKeyLog(label string, clientRandom, secret []byte) error {
+ 	_, err := c.KeyLogWriter.Write(logLine)
+ 	writerMutex.Unlock()
+ 
+-	return err
++	if err != nil {
++		return fmt.Errorf("tls: KeyLogWriter: %w", err)
++	}
++	return nil
+ }
+ 
+ // writerMutex protects all KeyLogWriters globally. It is rarely enabled,
+@@ -1711,8 +1708,8 @@ var writerMutex sync.Mutex
+ type Certificate struct {
+ 	Certificate [][]byte
+ 	// PrivateKey contains the private key corresponding to the public key in
+-	// Leaf. This must implement [crypto.Signer] with an RSA, ECDSA or Ed25519
+-	// PublicKey.
++	// Leaf. This must implement [crypto.Signer] with an RSA, ECDSA, Ed25519
++	// (TLS 1.2+), or ML-DSA (TLS 1.3) PublicKey.
+ 	//
+ 	// For a server up to TLS 1.2, it can also implement crypto.Decrypter with
+ 	// an RSA PublicKey.
+diff --git a/conn.go b/conn.go
+index e259fca..90fb822 100644
+--- a/conn.go
++++ b/conn.go
+@@ -58,6 +58,7 @@ type Conn struct {
+ 	// activeCertHandles contains the cache handles to certificates in
+ 	// peerCertificates that are used to track active references.
+ 	activeCertHandles []*activeCert
++	localCertificate  [][]byte
+ 	// verifiedChains contains the certificate chains that we built, as
+ 	// opposed to the ones presented by the server.
+ 	verifiedChains [][]*x509.Certificate
+@@ -1665,14 +1666,18 @@ func (c *Conn) handshakeContext(ctx context.Context) (ret error) {
+ }
+ 
+ // ConnectionState returns basic TLS details about the connection.
++//
++// The returned [ConnectionState] is only meaningful after the handshake has
++// completed, as reported by [ConnectionState.HandshakeComplete]; before then
++// its fields are not populated. The handshake is run automatically by the
++// first [Conn.Read] or [Conn.Write], or it can be triggered explicitly with
++// [Conn.Handshake].
+ func (c *Conn) ConnectionState() ConnectionState {
+ 	c.handshakeMutex.Lock()
+ 	defer c.handshakeMutex.Unlock()
+ 	return c.connectionStateLocked()
+ }
+ 
+-// var tlsunsafeekm = godebug.New("tlsunsafeekm") // [uTLS] unsupportted
+-
+ func (c *Conn) connectionStateLocked() ConnectionState {
+ 	var state ConnectionState
+ 	state.HandshakeComplete = c.isHandshakeComplete.Load()
+@@ -1686,6 +1691,7 @@ func (c *Conn) connectionStateLocked() ConnectionState {
+ 	state.ServerName = c.serverName
+ 	state.CipherSuite = c.cipherSuite
+ 	state.PeerCertificates = c.peerCertificates
++	state.LocalCertificate = c.localCertificate
+ 	state.VerifiedChains = c.verifiedChains
+ 	state.SignedCertificateTimestamps = c.scts
+ 	state.OCSPResponse = c.ocspResponse
+@@ -1699,16 +1705,7 @@ func (c *Conn) connectionStateLocked() ConnectionState {
+ 	if c.config.Renegotiation != RenegotiateNever {
+ 		state.ekm = noEKMBecauseRenegotiation
+ 	} else if c.vers != VersionTLS13 && !c.extMasterSecret {
+-		state.ekm = func(label string, context []byte, length int) ([]byte, error) {
+-			// [uTLS SECTION START]
+-			// Disabling unsupported godebug package
+-			// if tlsunsafeekm.Value() == "1" {
+-			// 	tlsunsafeekm.IncNonDefault()
+-			// 	return c.ekm(label, context, length)
+-			// }
+-			// [uTLS SECTION END]
+-			return noEKMBecauseNoEMS(label, context, length)
+-		}
++		state.ekm = noEKMBecauseNoEMS
+ 	} else {
+ 		state.ekm = c.ekm
+ 	}
+diff --git a/defaults.go b/defaults.go
+index 646fb47..6df8196 100644
+--- a/defaults.go
++++ b/defaults.go
+@@ -12,23 +12,26 @@ import (
+ // Defaults are collected in this file to allow distributions to more easily patch
+ // them to apply local policies.
+ 
+-// defaultCurvePreferences is the default set of supported key exchanges, as
+-// well as the preference order.
+-func defaultCurvePreferences() []CurveID {
+-	switch {
+-	// tlsmlkem=0 restores the pre-Go 1.24 default.
+-	//[uTLS] SECTION BEGIN
+-	// case tlsmlkem.Value() == "0":
+-	// 	return []CurveID{X25519, CurveP256, CurveP384, CurveP521}
+-	// // tlssecpmlkem=0 restores the pre-Go 1.26 default.
+-	// case tlssecpmlkem.Value() == "0":
+-	// 	return []CurveID{X25519MLKEM768, X25519, CurveP256, CurveP384, CurveP521}
+-	//[uTLS] SECTION END
++// defaultCurveEnabled returns whether the key exchange c is enabled by default.
++func defaultCurveEnabled(c CurveID) bool {
++	switch c {
++	case X25519, CurveP256, CurveP384, CurveP521:
++		return true
++	case X25519MLKEM768:
++		return true // [uTLS] TLS GODEBUG switches are not supported.
++	case SecP256r1MLKEM768, SecP384r1MLKEM1024:
++		return true // [uTLS] TLS GODEBUG switches are not supported.
+ 	default:
+-		return []CurveID{
+-			X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024,
+-			X25519, CurveP256, CurveP384, CurveP521,
+-		}
++		return false
++	}
++}
++
++// curvePreferenceOrder is the fixed preference order of key exchanges. It must
++// include every supported key exchange.
++func curvePreferenceOrder() []CurveID {
++	return []CurveID{
++		X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024,
++		X25519, CurveP256, CurveP384, CurveP521,
+ 	}
+ }
+ 
+@@ -67,13 +70,7 @@ func supportedCipherSuites(aesGCMPreferred bool) []uint16 {
+ func defaultCipherSuites(aesGCMPreferred bool) []uint16 {
+ 	cipherSuites := supportedCipherSuites(aesGCMPreferred)
+ 	return slices.DeleteFunc(cipherSuites, func(c uint16) bool {
+-		return disabledCipherSuites[c] ||
+-			// [uTLS section begins]
+-			// tlsrsakex.Value() != "1" && rsaKexCiphers[c] ||
+-			// tls3des.Value() != "1" && tdesCiphers[c]
+-			rsaKexCiphers[c] ||
+-			tdesCiphers[c]
+-		// [uTLS section ends]
++		return disabledCipherSuites[c]
+ 	})
+ }
+ 
+diff --git a/handshake_client.go b/handshake_client.go
+index 749c011..09c2fe7 100644
+--- a/handshake_client.go
++++ b/handshake_client.go
+@@ -144,7 +144,7 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
+ 		}
+ 
+ 		if len(hello.supportedCurves) == 0 {
+-			return nil, nil, nil, errors.New("tls: no supported elliptic curves for ECDHE")
++			return nil, nil, nil, errors.New("tls: no supported key exchange methods (CurveIDs)")
+ 		}
+ 		// Since the order is fixed, the first one is always the one to send a
+ 		// key share for. All the PQ hybrids sort first, and produce a fallback
+@@ -152,7 +152,7 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
+ 		curveID := hello.supportedCurves[0]
+ 		ke, err := keyExchangeForCurveID(curveID)
+ 		if err != nil {
+-			return nil, nil, nil, errors.New("tls: CurvePreferences includes unsupported curve")
++			return nil, nil, nil, errors.New("tls: internal error: supportsCurve accepted unimplemented curve")
+ 		}
+ 		keyShareKeys, hello.keyShares, err = ke.keyShares(config.rand())
+ 		if err != nil {
+@@ -695,17 +695,6 @@ func (hs *clientHandshakeState) pickCipherSuite() error {
+ 		return errors.New("tls: server chose an unconfigured cipher suite")
+ 	}
+ 
+-	// [UTLS SECTION START]
+-	// if hs.c.config.CipherSuites == nil && !fips140tls.Required() && rsaKexCiphers[hs.suite.id] {
+-	// 	tlsrsakex.Value() // ensure godebug is initialized
+-	// 	tlsrsakex.IncNonDefault()
+-	// }
+-	// if hs.c.config.CipherSuites == nil && !fips140tls.Required() && tdesCiphers[hs.suite.id] {
+-	// 	tls3des.Value() // ensure godebug is initialized
+-	// 	tls3des.IncNonDefault()
+-	// }
+-	// [UTLS SECTION END]
+-
+ 	hs.c.cipherSuite = hs.suite.id
+ 	return nil
+ }
+@@ -819,6 +808,9 @@ func (hs *clientHandshakeState) doFullHandshake() error {
+ 	if certRequested {
+ 		certMsg = new(certificateMsg)
+ 		certMsg.certificates = chainToSend.Certificate
++		if chainToSend != nil {
++			hs.c.localCertificate = chainToSend.Certificate
++		}
+ 		if _, err := hs.c.writeHandshakeRecord(certMsg, &hs.finishedHash); err != nil {
+ 			return err
+ 		}
+@@ -841,6 +833,7 @@ func (hs *clientHandshakeState) doFullHandshake() error {
+ 			hs.finishedHash.Sum())
+ 	} else {
+ 		if fips140tls.Required() {
++			// [uTLS] fips140ems is unsupported; retain mandatory EMS.
+ 			c.sendAlert(alertHandshakeFailure)
+ 			return errors.New("tls: FIPS 140-3 requires the use of Extended Master Secret")
+ 		}
+diff --git a/handshake_client_tls13.go b/handshake_client_tls13.go
+index 283e9b7..89bd442 100644
+--- a/handshake_client_tls13.go
++++ b/handshake_client_tls13.go
+@@ -349,7 +349,7 @@ func (hs *clientHandshakeStateTLS13) processHelloRetryRequest() error {
+ 		ke, err := keyExchangeForCurveID(curveID)
+ 		if err != nil {
+ 			c.sendAlert(alertInternalError)
+-			return errors.New("tls: CurvePreferences includes unsupported curve")
++			return errors.New("tls: internal error: supportsCurve accepted unimplemented curve")
+ 		}
+ 		hs.keyShareKeys, hello.keyShares, err = ke.keyShares(c.config.rand())
+ 		if err != nil {
+@@ -916,6 +916,10 @@ func (hs *clientHandshakeStateTLS13) sendClientCertificate() error {
+ 		return err
+ 	}
+ 
++	if cert != nil {
++		hs.c.localCertificate = cert.Certificate
++	}
++
+ 	certMsg := new(certificateMsgTLS13)
+ 
+ 	certMsg.certificate = *cert
+diff --git a/handshake_server.go b/handshake_server.go
+index 1f394b0..adfd953 100644
+--- a/handshake_server.go
++++ b/handshake_server.go
+@@ -210,14 +210,6 @@ func (c *Conn) readClientHello(ctx context.Context) (*clientHelloMsg, *echServer
+ 		return nil, nil, errors.New("tls: Encrypted Client Hello cannot be used pre-TLS 1.3")
+ 	}
+ 
+-	// [UTLS SECTION BEGIN]
+-	// Disable unsupported godebug package
+-	// if c.config.MinVersion == 0 && c.vers < VersionTLS12 {
+-	// 	tls10server.Value() // ensure godebug is initialized
+-	// 	tls10server.IncNonDefault()
+-	// }
+-	// [UTLS SECTION END]
+-
+ 	return clientHello, ech, nil
+ }
+ 
+@@ -411,18 +403,6 @@ func (hs *serverHandshakeState) pickCipherSuite() error {
+ 	}
+ 	c.cipherSuite = hs.suite.id
+ 
+-	// [UTLS SECTION BEGIN]
+-	// Disable unsupported godebug package
+-	// if c.config.CipherSuites == nil && !fips140tls.Required() && rsaKexCiphers[hs.suite.id] {
+-	// 	tlsrsakex.Value() // ensure godebug is initialized
+-	// 	tlsrsakex.IncNonDefault()
+-	// }
+-	// if c.config.CipherSuites == nil && !fips140tls.Required() && tdesCiphers[hs.suite.id] {
+-	// 	tls3des.Value() // ensure godebug is initialized
+-	// 	tls3des.IncNonDefault()
+-	// }
+-	// [UTLS SECTION END]
+-
+ 	for _, id := range hs.clientHello.cipherSuites {
+ 		if id == TLS_FALLBACK_SCSV {
+ 			// The client is doing a fallback connection. See RFC 7507.
+@@ -629,6 +609,10 @@ func (hs *serverHandshakeState) doFullHandshake() error {
+ 
+ 	certMsg := new(certificateMsg)
+ 	certMsg.certificates = hs.cert.Certificate
++	// Set localCertificate here, rather than at certificate selection time, so
++	// that it is only populated when a certificate is actually presented to the
++	// peer, and not on resumed connections.
++	c.localCertificate = hs.cert.Certificate
+ 	if _, err := hs.c.writeHandshakeRecord(certMsg, &hs.finishedHash); err != nil {
+ 		return err
+ 	}
+@@ -747,6 +731,7 @@ func (hs *serverHandshakeState) doFullHandshake() error {
+ 			hs.finishedHash.Sum())
+ 	} else {
+ 		if fips140tls.Required() {
++			// [uTLS] fips140ems is unsupported; retain mandatory EMS.
+ 			c.sendAlert(alertHandshakeFailure)
+ 			return errors.New("tls: FIPS 140-3 requires the use of Extended Master Secret")
+ 		}
+diff --git a/handshake_server_tls13.go b/handshake_server_tls13.go
+index f882d05..b94e78f 100644
+--- a/handshake_server_tls13.go
++++ b/handshake_server_tls13.go
+@@ -263,7 +263,7 @@ func (hs *serverHandshakeStateTLS13) processClientHello() error {
+ 	ke, err := keyExchangeForCurveID(selectedGroup)
+ 	if err != nil {
+ 		c.sendAlert(alertInternalError)
+-		return errors.New("tls: CurvePreferences includes unsupported curve")
++		return errors.New("tls: internal error: supportsCurve accepted unimplemented curve")
+ 	}
+ 	hs.sharedKey, hs.hello.serverShare, err = ke.serverSharedSecret(c.config.rand(), clientKeyShare.data)
+ 	if err != nil {
+@@ -512,6 +512,9 @@ func (hs *serverHandshakeStateTLS13) pickCertificate() error {
+ 		}
+ 		return err
+ 	}
++	if certificate != nil {
++		hs.c.localCertificate = certificate.Certificate
++	}
+ 	hs.sigAlg, err = selectSignatureScheme(c.vers, certificate, hs.clientHello.supportedSignatureAlgorithms)
+ 	if err != nil {
+ 		// getCertificate returned a certificate that is unsupported or
+diff --git a/internal/testenv/testenv.go b/internal/testenv/testenv.go
+index 938c1ed..66c63b5 100644
+--- a/internal/testenv/testenv.go
++++ b/internal/testenv/testenv.go
+@@ -11,10 +11,18 @@
+ package testenv
+ 
+ import (
++	"os"
+ 	"runtime"
+ 	"testing"
+ )
+ 
++// SetGODEBUG appends v to the GODEBUG environment variable for the
++// duration of the test.
++func SetGODEBUG(t testing.TB, v string) {
++	t.Helper()
++	t.Setenv("GODEBUG", os.Getenv("GODEBUG")+","+v)
++}
++
+ // MustHaveExternalNetwork checks that the current system can use
+ // external (non-localhost) networks.
+ // If not, MustHaveExternalNetwork calls t.Skip with an explanation.
+diff --git a/key_agreement.go b/key_agreement.go
+index f9a642a..4388bca 100644
+--- a/key_agreement.go
++++ b/key_agreement.go
+@@ -168,7 +168,7 @@ func (ka *ecdheKeyAgreement) generateServerKeyExchange(config *Config, cert *Cer
+ 		return nil, errors.New("tls: no supported elliptic curves offered")
+ 	}
+ 	if _, ok := curveForCurveID(ka.curveID); !ok {
+-		return nil, errors.New("tls: CurvePreferences includes unsupported curve")
++		return nil, errors.New("tls: internal error: supportsCurve accepted unimplemented curve")
+ 	}
+ 
+ 	key, err := generateECDHEKey(config.rand(), ka.curveID)
+diff --git a/prf.go b/prf.go
+index 18f8396..cc36399 100644
+--- a/prf.go
++++ b/prf.go
+@@ -249,7 +249,7 @@ func noEKMBecauseRenegotiation(label string, context []byte, length int) ([]byte
+ // Master Secret is not negotiated and thus we wish to fail all key-material
+ // export requests.
+ func noEKMBecauseNoEMS(label string, context []byte, length int) ([]byte, error) {
+-	return nil, errors.New("crypto/tls: ExportKeyingMaterial is unavailable when neither TLS 1.3 nor Extended Master Secret are negotiated; override with GODEBUG=tlsunsafeekm=1")
++	return nil, errors.New("crypto/tls: ExportKeyingMaterial is unavailable when neither TLS 1.3 nor Extended Master Secret are negotiated")
+ }
+ 
+ // ekmFromMasterSecret generates exported keying material as defined in RFC 5705.
+diff --git a/tls.go b/tls.go
+index d75ebf8..34bc9e0 100644
+--- a/tls.go
++++ b/tls.go
+@@ -113,6 +113,8 @@ func Listen(network, laddr string, config *Config) (net.Listener, error) {
+ 
+ type timeoutError struct{}
+ 
++var _ error = timeoutError{}
++
+ func (timeoutError) Error() string   { return "tls: DialWithDialer timed out" }
+ func (timeoutError) Timeout() bool   { return true }
+ func (timeoutError) Temporary() bool { return true }
+@@ -240,10 +242,6 @@ func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Con
+ // files. The files must contain PEM encoded data. The certificate file may
+ // contain intermediate certificates following the leaf certificate to form a
+ // certificate chain. On successful return, Certificate.Leaf will be populated.
+-//
+-// Before Go 1.23 Certificate.Leaf was left nil, and the parsed certificate was
+-// discarded. This behavior can be re-enabled by setting "x509keypairleaf=0"
+-// in the GODEBUG environment variable.
+ func LoadX509KeyPair(certFile, keyFile string) (Certificate, error) {
+ 	certPEMBlock, err := os.ReadFile(certFile)
+ 	if err != nil {
+@@ -256,14 +254,8 @@ func LoadX509KeyPair(certFile, keyFile string) (Certificate, error) {
+ 	return X509KeyPair(certPEMBlock, keyPEMBlock)
+ }
+ 
+-// var x509keypairleaf = godebug.New("x509keypairleaf") [uTLS]
+-
+ // X509KeyPair parses a public/private key pair from a pair of
+ // PEM encoded data. On successful return, Certificate.Leaf will be populated.
+-//
+-// Before Go 1.23 Certificate.Leaf was left nil, and the parsed certificate was
+-// discarded. This behavior can be re-enabled by setting "x509keypairleaf=0"
+-// in the GODEBUG environment variable.
+ func X509KeyPair(certPEMBlock, keyPEMBlock []byte) (Certificate, error) {
+ 	fail := func(err error) (Certificate, error) { return Certificate{}, err }
+ 
+@@ -369,20 +361,21 @@ func X509KeyPair(certPEMBlock, keyPEMBlock []byte) (Certificate, error) {
+ // PKCS #1 private keys by default, while OpenSSL 1.0.0 generates PKCS #8 keys.
+ // OpenSSL ecparam generates SEC1 EC private keys for ECDSA. We try all three.
+ func parsePrivateKey(der []byte) (crypto.PrivateKey, error) {
+-	if key, err := x509.ParsePKCS1PrivateKey(der); err == nil {
+-		return key, nil
++	key, err := x509.ParsePKCS8PrivateKey(der)
++	pkcs8Err := err // Return the PKCS#8 error if all parsing attempts fail.
++	if err != nil {
++		key, err = x509.ParsePKCS1PrivateKey(der)
+ 	}
+-	if key, err := x509.ParsePKCS8PrivateKey(der); err == nil {
+-		switch key := key.(type) {
+-		case *rsa.PrivateKey, *ecdsa.PrivateKey, ed25519.PrivateKey, *mldsa.PrivateKey:
+-			return key, nil
+-		default:
+-			return nil, errors.New("tls: found unknown private key type in PKCS#8 wrapping")
+-		}
++	if err != nil {
++		key, err = x509.ParseECPrivateKey(der)
++	}
++	if err != nil {
++		return nil, fmt.Errorf("tls: failed to parse private key: %w", pkcs8Err)
+ 	}
+-	if key, err := x509.ParseECPrivateKey(der); err == nil {
++	switch key := key.(type) {
++	case *rsa.PrivateKey, *ecdsa.PrivateKey, ed25519.PrivateKey, *mldsa.PrivateKey:
+ 		return key, nil
++	default:
++		return nil, errors.New("tls: found unknown private key type in PKCS#8 wrapping")
+ 	}
+-
+-	return nil, errors.New("tls: failed to parse private key")
+ }
+diff --git a/tls_test.go b/tls_test.go
+index 8253d93..874d4f3 100644
+--- a/tls_test.go
++++ b/tls_test.go
+@@ -1664,7 +1664,7 @@ func TestCipherSuites(t *testing.T) {
+ 	}
+ 
+ 	// Check that disabled suites are marked insecure.
+-	for _, badSuites := range []map[uint16]bool{disabledCipherSuites, rsaKexCiphers} {
++	for _, badSuites := range []map[uint16]bool{disabledCipherSuites} {
+ 		for id := range badSuites {
+ 			c := CipherSuiteByID(id)
+ 			if c == nil {
+diff --git a/u_handshake_client.go b/u_handshake_client.go
+index e27c40e..51c6d79 100644
+--- a/u_handshake_client.go
++++ b/u_handshake_client.go
+@@ -286,7 +286,7 @@ func (c *Conn) makeClientHelloForApplyPreset() (*clientHelloMsg, *keySharePrivat
+ 		}
+ 
+ 		if len(hello.supportedCurves) == 0 {
+-			return nil, nil, nil, errors.New("tls: no supported elliptic curves for ECDHE")
++			return nil, nil, nil, errors.New("tls: no supported key exchange methods (CurveIDs)")
+ 		}
+ 		// curveID := hello.supportedCurves[0]
+ 		// keyShareKeys = &keySharePrivateKeys{curveID: curveID}
+diff --git a/u_stdlib_cleanups_test.go b/u_stdlib_cleanups_test.go
+new file mode 100644
+index 0000000..4d03194
+--- /dev/null
++++ b/u_stdlib_cleanups_test.go
+@@ -0,0 +1,230 @@
++package tls
++
++import (
++	"bytes"
++	"crypto"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/rsa"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"errors"
++	"math/big"
++	"strings"
++	"testing"
++	"time"
++)
++
++func makeSelfSignedCertForTest(t *testing.T, dns string) Certificate {
++	t.Helper()
++	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	now := time.Now()
++	tmpl := &x509.Certificate{
++		SerialNumber:          big.NewInt(1),
++		Subject:               pkix.Name{CommonName: dns},
++		NotBefore:             now.Add(-time.Hour),
++		NotAfter:              now.Add(time.Hour),
++		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
++		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
++		BasicConstraintsValid: true,
++		IsCA:                  true,
++		DNSNames:              []string{dns},
++	}
++	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
++	if err != nil {
++		t.Fatal(err)
++	}
++	parsed, err := x509.ParseCertificate(der)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return Certificate{
++		Certificate: [][]byte{der},
++		PrivateKey:  priv,
++		Leaf:        parsed,
++	}
++}
++
++func runHandshakePairForLocalCertTest(t *testing.T, cliCfg, srvCfg *Config) (cliState, srvState ConnectionState) {
++	t.Helper()
++	cConn, sConn := newMemPipe()
++	defer cConn.Close()
++	defer sConn.Close()
++
++	srvErr := make(chan error, 1)
++	var s *Conn
++	go func() {
++		s = Server(sConn, srvCfg)
++		defer s.Close()
++		srvErr <- s.Handshake()
++	}()
++	c := Client(cConn, cliCfg)
++	defer c.Close()
++	if err := c.Handshake(); err != nil {
++		t.Fatalf("client handshake failed: %v", err)
++	}
++	if err := <-srvErr; err != nil {
++		t.Fatalf("server handshake failed: %v", err)
++	}
++	return c.ConnectionState(), s.ConnectionState()
++}
++
++func TestLocalCertificatePopulated(t *testing.T) {
++	srvCert := makeSelfSignedCertForTest(t, "srv.example")
++	cliCert := makeSelfSignedCertForTest(t, "cli.example")
++
++	srvRoots := x509.NewCertPool()
++	srvRoots.AddCert(srvCert.Leaf)
++	cliRoots := x509.NewCertPool()
++	cliRoots.AddCert(cliCert.Leaf)
++
++	for _, vers := range []uint16{VersionTLS12, VersionTLS13} {
++		cache := NewLRUClientSessionCache(4)
++		srvCfg := &Config{
++			MinVersion:   vers,
++			MaxVersion:   vers,
++			Certificates: []Certificate{srvCert},
++			ClientAuth:   RequireAndVerifyClientCert,
++			ClientCAs:    cliRoots,
++		}
++		cliCfg := &Config{
++			MinVersion:         vers,
++			MaxVersion:         vers,
++			ServerName:         "srv.example",
++			RootCAs:            srvRoots,
++			Certificates:       []Certificate{cliCert},
++			ClientSessionCache: cache,
++		}
++
++		// Full mTLS handshake populates LocalCertificate on both peers.
++		cs, ss := runHandshakePairForLocalCertTest(t, cliCfg, srvCfg)
++		if cs.DidResume || ss.DidResume {
++			t.Fatalf("vers %x: expected fresh handshake", vers)
++		}
++		if len(cs.LocalCertificate) != 1 || !bytes.Equal(cs.LocalCertificate[0], cliCert.Certificate[0]) {
++			t.Fatalf("vers %x: client LocalCertificate mismatch", vers)
++		}
++		if len(ss.LocalCertificate) != 1 || !bytes.Equal(ss.LocalCertificate[0], srvCert.Certificate[0]) {
++			t.Fatalf("vers %x: server LocalCertificate mismatch", vers)
++		}
++
++		// Resumed handshake must leave LocalCertificate nil.
++		csResumed, ssResumed := runHandshakePairForLocalCertTest(t, cliCfg, srvCfg)
++		if vers == VersionTLS12 && (!csResumed.DidResume || !ssResumed.DidResume) {
++			t.Fatalf("TLS 1.2 expected session resumption")
++		}
++		if csResumed.DidResume && csResumed.LocalCertificate != nil {
++			t.Fatalf("vers %x: resumed client LocalCertificate = %v, want nil", vers, csResumed.LocalCertificate)
++		}
++		if ssResumed.DidResume && ssResumed.LocalCertificate != nil {
++			t.Fatalf("vers %x: resumed server LocalCertificate = %v, want nil", vers, ssResumed.LocalCertificate)
++		}
++	}
++
++	// Server without ClientAuth leaves client LocalCertificate nil.
++	csNoClient, ssNoClient := runHandshakePairForLocalCertTest(t,
++		&Config{MinVersion: VersionTLS13, MaxVersion: VersionTLS13, ServerName: "srv.example", RootCAs: srvRoots},
++		&Config{MinVersion: VersionTLS13, MaxVersion: VersionTLS13, Certificates: []Certificate{srvCert}},
++	)
++	if csNoClient.LocalCertificate != nil {
++		t.Fatalf("expected nil client LocalCertificate when no client cert sent, got %v", csNoClient.LocalCertificate)
++	}
++	if len(ssNoClient.LocalCertificate) != 1 || !bytes.Equal(ssNoClient.LocalCertificate[0], srvCert.Certificate[0]) {
++		t.Fatalf("server LocalCertificate mismatch without ClientAuth")
++	}
++}
++
++func TestVerifyHandshakeSignatureHashUnavailable(t *testing.T) {
++	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	err = verifyHandshakeSignature(signatureECDSA, &priv.PublicKey, crypto.Hash(255), []byte("msg"), []byte("sig"))
++	if err == nil || !strings.Contains(err.Error(), "hash function unavailable") {
++		t.Fatalf("expected hash function unavailable error, got %v", err)
++	}
++}
++
++func TestCurvePreferencesAndSupportsCurve(t *testing.T) {
++	cfg := &Config{CurvePreferences: []CurveID{CurveID(0x9999), CurveP256, X25519MLKEM768}}
++	if cfg.supportsCurve(VersionTLS13, CurveID(0x9999)) {
++		t.Fatal("unimplemented CurveID 0x9999 should not be supported")
++	}
++	if cfg.supportsCurve(VersionTLS12, X25519MLKEM768) {
++		t.Fatal("X25519MLKEM768 must not be supported in TLS 1.2")
++	}
++	got13 := cfg.curvePreferences(VersionTLS13)
++	if len(got13) != 2 || got13[0] != X25519MLKEM768 || got13[1] != CurveP256 {
++		t.Fatalf("curvePreferences(TLS 1.3) = %v, want [X25519MLKEM768 CurveP256]", got13)
++	}
++}
++
++type errWriter struct{ err error }
++
++func (w errWriter) Write([]byte) (int, error) { return 0, w.err }
++
++func TestWriteKeyLogWrapsError(t *testing.T) {
++	sentinel := errors.New("disk full")
++	cfg := &Config{KeyLogWriter: errWriter{err: sentinel}}
++	err := cfg.writeKeyLog(keyLogLabelTLS12, make([]byte, 32), make([]byte, 48))
++	if !errors.Is(err, sentinel) || err == nil || !strings.Contains(err.Error(), "tls: KeyLogWriter:") {
++		t.Fatalf("writeKeyLog err = %v, want wrapped %v", err, sentinel)
++	}
++}
++
++func TestParsePrivateKeyPrefersPKCS8Error(t *testing.T) {
++	if _, err := parsePrivateKey([]byte("not-der")); err == nil || !strings.Contains(err.Error(), "tls: failed to parse private key:") {
++		t.Fatalf("parsePrivateKey invalid DER err = %v", err)
++	}
++
++	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
++	if err != nil {
++		t.Fatal(err)
++	}
++	pkcs1DER := x509.MarshalPKCS1PrivateKey(rsaKey)
++	if _, err := parsePrivateKey(pkcs1DER); err != nil {
++		t.Fatalf("parsePrivateKey PKCS1 failed: %v", err)
++	}
++	pkcs8DER, err := x509.MarshalPKCS8PrivateKey(rsaKey)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := parsePrivateKey(pkcs8DER); err != nil {
++		t.Fatalf("parsePrivateKey PKCS8 failed: %v", err)
++	}
++
++	ecKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	ecDER, err := x509.MarshalECPrivateKey(ecKey)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := parsePrivateKey(ecDER); err != nil {
++		t.Fatalf("parsePrivateKey EC failed: %v", err)
++	}
++}
++
++func TestDisabledRSAKexAnd3DESCipherSuites(t *testing.T) {
++	for _, id := range []uint16{
++		TLS_RSA_WITH_AES_128_CBC_SHA256,
++		TLS_RSA_WITH_AES_128_GCM_SHA256,
++		TLS_RSA_WITH_AES_256_GCM_SHA384,
++		TLS_ECDHE_RSA_WITH_3DES_EDE_CBC_SHA,
++		TLS_RSA_WITH_3DES_EDE_CBC_SHA,
++	} {
++		if !disabledCipherSuites[id] {
++			t.Fatalf("%#04x missing from disabledCipherSuites", id)
++		}
++		for _, def := range defaultCipherSuites(true) {
++			if def == id {
++				t.Fatalf("%#04x unexpectedly present in defaultCipherSuites", id)
++			}
++		}
++	}
++}

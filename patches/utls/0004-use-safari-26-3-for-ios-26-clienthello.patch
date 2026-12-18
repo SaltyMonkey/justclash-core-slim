@@ -14,12 +14,12 @@ Profile references
   https://github.com/lexiforest/curl-impersonate/blob/050900aaeb01946c27362033f9b65033a7e03499/tests/signatures/safari270_ios.yaml
 
 diff --git a/u_browser_profiles_test.go b/u_browser_profiles_test.go
-index 5461344..f4a4df8 100644
+index 7924b86..cab5b7d 100644
 --- a/u_browser_profiles_test.go
 +++ b/u_browser_profiles_test.go
-@@ -328,3 +328,56 @@ func TestEdge157Profile(t *testing.T) {
+@@ -275,3 +275,56 @@ func TestShuffleChromeTLSExtensions(t *testing.T) {
+ 		t.Fatalf("fallback moved slot 7: %T", fallback[7])
  	}
- 	assertSigAlgGREASEReplaced(t, HelloEdge_157)
  }
 +
 +func TestIOS26Profile(t *testing.T) {
@@ -75,12 +75,13 @@ index 5461344..f4a4df8 100644
 +	}
 +}
 diff --git a/u_common.go b/u_common.go
-index c6069d7..2cf78a0 100644
+index 9d9952d..2bdc907 100644
 --- a/u_common.go
 +++ b/u_common.go
 @@ -654,11 +654,12 @@ var (
- 	// Chrome 158 uses the shared Chrome 155-based ClientHello spec.
+ 	// Chrome 158 and 159 use the shared Chrome 155-based ClientHello spec.
  	HelloChrome_158 = ClientHelloID{helloChrome, "158", nil, nil}
+ 	HelloChrome_159 = ClientHelloID{helloChrome, "159", nil, nil}
  
 -	HelloIOS_Auto = HelloIOS_14
 +	HelloIOS_Auto = HelloIOS_26

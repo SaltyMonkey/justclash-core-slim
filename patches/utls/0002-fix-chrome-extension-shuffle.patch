@@ -15,7 +15,7 @@ diff --git a/u_browser_profiles_test.go b/u_browser_profiles_test.go
 index 06738ce..7924b86 100644
 --- a/u_browser_profiles_test.go
 +++ b/u_browser_profiles_test.go
-@@ -194,3 +194,84 @@ func TestChrome158ProfileAndTrustAnchors(t *testing.T) {
+@@ -194,3 +194,84 @@ func TestChrome159ProfileAndTrustAnchors(t *testing.T) {
  		t.Fatal("expected UnmarshalJSON to reject empty trust anchor ID")
  	}
  }

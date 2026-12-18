@@ -1,0 +1,377 @@
+Add Edge 157 and 158 ClientHello profiles
+
+This patch targets MetaCubeX/utls v1.9.0-alpha.1 in this series.
+
+Use one Chrome 155-based ClientHello spec (with trust_anchors removed)
+for HelloEdge_157 and HelloEdge_158, and set HelloEdge_Auto to
+HelloEdge_158. Keep the Chrome-based signature list, GREASE, hybrid key
+share, ALPS, and extension permutation.
+
+Checked locally against live ClientHello captures from Microsoft Edge
+157.0.4341.60 and Microsoft Edge 158.0.4370.45 (64-bit) on Windows. Both
+captures had 18 extensions (no trust_anchors and no experimental 0x12e0),
+and offered ML-DSA and GREASE in signature_algorithms, X25519MLKEM768 as
+a key share, and ALPS (0x44cd). The raw Edge 158 capture hex is included
+in u_fingerprinter_test.go to verify Fingerprinter parsing, ApplyPreset
+re-GREASEing, and TLS 1.3 handshake.
+
+Implementation and capture reference
+- Medium1992/utls f03e50a and the Edge 157.0.4341.60 capture documented by
+  mihomo-proxy-ros.
+  https://github.com/Medium1992/utls/commit/f03e50a184276d232bee8fd8e21e920dbf739c60
+  https://github.com/Medium1992/mihomo-proxy-ros/blob/main/core_patches/utls/apply.sh
+
+diff --git a/u_common.go b/u_common.go
+index efaeb1e..9d9952d 100644
+--- a/u_common.go
++++ b/u_common.go
+@@ -662,9 +662,13 @@ var (
+ 
+ 	HelloAndroid_11_OkHttp = ClientHelloID{helloAndroid, "11", nil, nil}
+ 
+-	HelloEdge_Auto = HelloEdge_85 // HelloEdge_106 seems to be incompatible with this library
++	HelloEdge_Auto = HelloEdge_158
+ 	HelloEdge_85   = ClientHelloID{helloEdge, "85", nil, nil}
+ 	HelloEdge_106  = ClientHelloID{helloEdge, "106", nil, nil}
++	// Edge 157 and 158 share the Chrome 155-based ClientHello spec without
++	// trust_anchors.
++	HelloEdge_157 = ClientHelloID{helloEdge, "157", nil, nil}
++	HelloEdge_158 = ClientHelloID{helloEdge, "158", nil, nil}
+ 
+ 	HelloSafari_Auto = HelloSafari_26_3
+ 	HelloSafari_16_0 = ClientHelloID{helloSafari, "16.0", nil, nil}
+diff --git a/u_edge_profile_test.go b/u_edge_profile_test.go
+new file mode 100644
+index 0000000..c68f50c
+--- /dev/null
++++ b/u_edge_profile_test.go
+@@ -0,0 +1,67 @@
++package tls
++
++import (
++	"reflect"
++	"testing"
++)
++
++func TestEdge158Profile(t *testing.T) {
++	if HelloEdge_Auto != HelloEdge_158 {
++		t.Fatalf("HelloEdge_Auto = %s, want %s", HelloEdge_Auto.Str(), HelloEdge_158.Str())
++	}
++
++	spec158, err := UTLSIdToSpec(HelloEdge_158)
++	if err != nil {
++		t.Fatal(err)
++	}
++	spec157, err := UTLSIdToSpec(HelloEdge_157)
++	if err != nil {
++		t.Fatal(err)
++	}
++	assertSpecMatchesExcept(t, spec157, spec158, nil)
++
++	chromeSpec, err := UTLSIdToSpec(HelloChrome_155)
++	if err != nil {
++		t.Fatal(err)
++	}
++	assertSpecMatchesExcept(t, spec158, chromeSpec, reflect.TypeOf((*TrustAnchorsExtension)(nil)))
++
++	for _, id := range []ClientHelloID{HelloEdge_157, HelloEdge_158} {
++		uconn := buildTestClientHello(t, id)
++		var hasHybrid, hasTLS13, hasOldTLS bool
++		var sigAlgs *SignatureAlgorithmsExtension
++		for _, ext := range uconn.Extensions {
++			switch e := ext.(type) {
++			case *TrustAnchorsExtension:
++				t.Fatalf("%s must not include TrustAnchorsExtension", id.Str())
++			case *SupportedCurvesExtension:
++				for _, curve := range e.Curves {
++					if curve == X25519MLKEM768 {
++						hasHybrid = true
++					}
++				}
++			case *SupportedVersionsExtension:
++				for _, v := range e.Versions {
++					if v == VersionTLS13 {
++						hasTLS13 = true
++					}
++					if v == VersionTLS10 || v == VersionTLS11 {
++						hasOldTLS = true
++					}
++				}
++			case *SignatureAlgorithmsExtension:
++				sigAlgs = e
++			}
++		}
++		if !hasHybrid {
++			t.Fatalf("%s missing X25519MLKEM768", id.Str())
++		}
++		if !hasTLS13 || hasOldTLS {
++			t.Fatalf("unexpected %s TLS versions (tls13=%v, old=%v)", id.Str(), hasTLS13, hasOldTLS)
++		}
++		if sigAlgs == nil || !isGREASEUint16(uint16(sigAlgs.SupportedSignatureAlgorithms[0])) {
++			t.Fatalf("%s missing per-connection GREASE in SignatureAlgorithmsExtension", id.Str())
++		}
++		assertSigAlgGREASEReplaced(t, id)
++	}
++}
+diff --git a/u_fingerprinter_test.go b/u_fingerprinter_test.go
+index 08a54c9..7fdfcbc 100644
+--- a/u_fingerprinter_test.go
++++ b/u_fingerprinter_test.go
+@@ -12,6 +12,8 @@ import (
+ 	"net"
+ 	"reflect"
+ 	"testing"
++
++	"github.com/metacubex/utls/dicttls"
+ )
+ 
+ func assertEquality(t *testing.T, fieldName string, expected, actual interface{}) {
+@@ -729,3 +731,224 @@ func TestFingerprintDumpLargerThanExtensions(t *testing.T) {
+ 		t.Error("clientHelloSpec cannot be nil")
+ 	}
+ }
++
++func TestEdge158RawClientHelloFingerprint(t *testing.T) {
++	// Live capture from Microsoft Edge 158.0.4370.45 (Official build, 64-bit) on Windows
++	// with a fresh temporary profile (--user-data-dir) connecting to example.com:
++	//   TLS Record: 16 03 01 06 dc (len=1756, total capture 1761 bytes)
++	//   Handshake:  ClientHello (len=1752), ClientVersion TLS 1.2 (0x0303), SessionID 32 bytes
++	//   CipherSuites (16): GREASE (0x0a0a) + 15 suites matching HelloEdge_158
++	//   CompressionMethods (1): 0x00
++	//   Extensions (18):
++	//     GREASE (0x9a9a, 0B), application_settings_new (0x44cd: ["h2"]), SCT (0x0012),
++	//     key_share (0x0033: GREASE 0xfafa 1B, X25519MLKEM768 1216B, X25519 32B),
++	//     session_ticket (0x0023), extended_master_secret (0x0017), status_request (0x0005),
++	//     supported_groups (0x000a: GREASE 0xfafa, X25519MLKEM768, X25519, P-256, P-384),
++	//     psk_key_exchange_modes (0x002d: [0x01]),
++	//     signature_algorithms (0x000d: GREASE 0x2a2a, MLDSA44, MLDSA65, MLDSA87, + 8 ECDSA/RSA),
++	//     renegotiation_info (0xff01: [0x00]),
++	//     encrypted_client_hello (0xfe0d: outer=0, HKDF-SHA256/AES-128-GCM, enc=32B, payload=176B),
++	//     supported_versions (0x002b: GREASE 0xcaca, TLS 1.3, TLS 1.2),
++	//     server_name (0x0000: "example.com"), ALPN (0x0010: ["h2", "http/1.1"]),
++	//     ec_point_formats (0x000b: [0x00]), compress_certificate (0x001b: [brotli]),
++	//     GREASE (0x4a4a, 1B: 0x00)
++	//   Note: no trust_anchors (0xca34) and no experimental 0x12e0 extension.
++	const rawHex = "16030106dc010006d803035117c19574e8059b2d173723e616211e2b4eb828ad946dbfaef7d1d313ed07ed2035d5e92c675879404fca9234ecf032fd1ea20855435fc470763733d77536afd200200a0a130113021303c02bc02fc02cc030cca9cca8c013c014009c009d002f00350100066f9a9a000044cd0005000302683200120000003304ef04edfafa00010011ec04c0440639e3240138361c40209d1dc2423fa5bd60534d0f3535a4e3674185bc6b81126d283b5d3c0abd9242c1a6007c0a5291c045a07b1fcb5630228b69082888705c0ef4272cfe89759549b94493008b710b5c4711dbf0ce313265fa1cb7e20515e3ba66961c3b0b5977f87499f1e9096ec81117baa738519048b693df5b016930a4b099175ce06fa6eb964af993c9a17f0adc108eebcb31f05a676072a3e16bf579c119339b44fc09eb0b4ba260a514a30b1c8983e9f0becb544aeb981ec083120f6763772c0dc4080a3ae9910da68e6be6629a73685353b7d7e48c2f0869e1c0a22e5281024497f816768498c2116a4f557666257c4c1fd88b2573242c5bc0c5b681bd187b451ab9f97242e5dba7e6a64d885371bf45888c42913766a9633373953c41ec57bf3170b2898a9142137cd36038e18875996c4efb2920014486f38b7753959f21b780f6e09d6e2a2d61b76490c9a7c79056c27491191b64980c29b5d4a61b6b94806856cae5a57be629efaa0a5f778bd0d224e32c1c8d4825988356ffc4366bd93e022ac71741adbe16bb09e07142a1673e46adcf3821b9b5b26b98c2a9162d5d2c9058778dac67cec9b92b12174f18067097698b3d295da2d618a340b9c650297e624f1a1903cfcb370d05b4342417942703447a6c1df66cbba827230b040100a86ea7a3cdd11a7d6800f0104a54d6850b528aee532c1922887bb95fb664a6b7b3cc5d6755780a1cbd151e507b830ac44a082b9db1b56502b5452c6b55a4559acb9c2390307a2dcab2cac253c1f716a724a838cbbf331159a38c00d1ec4201e58b43e71cf8a154eac649c0d79adef5264f59720a825812d42edb41142058581460c3cafa28d4bcc1515470a22442422a5d47068e842481974723b555841f353d0e1019a775c64bcba448586407262db9bc0ecb3b1cb23541520b53df9a881b04aa13001242c2bd20d83450520fa568419729bdb8c09d2c36b4a44a8209304962d4b46ee3746f90a34679c76d09311ea177c4c145884027a94789e84744df614afc398b8b0a0f01811121c01093fc87f51a46bff5005b384e2d09a419c9308b55b333eb950b547fbc199db147a1c6d823fa6574c33b2ecd104650975b56841822064d0ee05a43b333f4f0c7056745eaa755951cc8cf59b2df7531ddd9b546f9c51a38cbf7d11558a1245ca7a3d0a65a9b75cfb2a01c918b3729689a6bf581319b0a2619380acc40489b5ca1941c74d47ce6ca077509ad8667b964c55c81240e34066531f9715a078186e74e004a15064151c3141414f84811515a47261b16f1afcd3c1030db3a1e347371a7c8ea13c7e9e542dd75a80156c32d66198d00233ba109ae416a80159f2b919ec8a031a85530f5f849d1f62f36f75c963389e8064376d3976d695c87f55625570edd184bfd1b0565a58444e646f7203f33716b8bbaaf234b1554e88cf45101186059ed3c5a2c71aee6a164c16b9bc230937f4694651a9e08f13cc38a258a94be1a66836697718bd2c39a3926f3962826a82b718a03a14578de46a1aa83cee23818e7d892a57cb2b706c89620339ea00f32e188381a10dd861b81bb6ad4d1c1fd385b02374bc9542c8ce43cc7d95470eaca4207ab27ad395a52660bd2e31b17d112db53fadfb1d385cc0362098a801c8dc746c9bcd023a02a15675a79cec65b640f21eccb3790633408aed3013054d18812001d002020b229d5c31f552b1cfbce7962d323dfed8c73d33cc3fa210859a378fc50a2720023000000170000000500050100000000000a000c000afafa11ec001d00170018002d00020101000d001a00182a2a09040905090604030804040105030805050108060601ff01000100fe0d00da00000100013400200b708181b7d47fa09eabc1deda056c6fa37540c59a01e45811654e70297a7a5900b07d02310b10f2aecde56ac05af6e2c5c0b4637fe4fadab067c8e75d0cc1a8ed119b8dbf26c690c4124617f22eef484e0e01843e800b094da64e3bf821010b984718531a5c9fbbc321b3c73a6b60890221f3a534da41a99c1ade39500e0fe5b0ba8138c407445c5ed121d13dcbb6202fd2f63355c7884e02c0d55dee09f51519ec912512fec705d56bd83e7239e4f77d6000fc3818e138a8cef185041cac59fe2bfcad52343be30ba4112c937dd88523b7002b000706caca0304030300000010000e00000b6578616d706c652e636f6d0010000e000c02683208687474702f312e31000b00020100001b00030200024a4a000100"
++
++	rawRecord, err := hex.DecodeString(rawHex)
++	if err != nil {
++		t.Fatalf("hex.DecodeString: %v", err)
++	}
++
++	fp := &Fingerprinter{}
++	spec, err := fp.FingerprintClientHello(rawRecord)
++	if err != nil {
++		t.Fatalf("FingerprintClientHello failed without AllowBluntMimicry: %v", err)
++	}
++	if spec.TLSVersMin != 0 || spec.TLSVersMax != 0 {
++		t.Fatalf("expected TLSVersMin/TLSVersMax cleared when supported_versions present, got [%#04x..%#04x]", spec.TLSVersMin, spec.TLSVersMax)
++	}
++
++	edgeSpec, err := UTLSIdToSpec(HelloEdge_158)
++	if err != nil {
++		t.Fatal(err)
++	}
++	assertSpecMatchesExcept(t, *spec, edgeSpec, nil)
++
++	if len(spec.Extensions) != 18 {
++		t.Fatalf("extension count = %d, want 18", len(spec.Extensions))
++	}
++	firstGrease, ok := spec.Extensions[0].(*UtlsGREASEExtension)
++	if !ok || firstGrease.Value != GREASE_PLACEHOLDER || len(firstGrease.Body) != 0 {
++		t.Fatalf("first extension = %#v, want empty UtlsGREASEExtension", spec.Extensions[0])
++	}
++	lastGrease, ok := spec.Extensions[len(spec.Extensions)-1].(*UtlsGREASEExtension)
++	if !ok || lastGrease.Value != GREASE_PLACEHOLDER || !bytes.Equal(lastGrease.Body, []byte{0}) {
++		t.Fatalf("last extension = %#v, want UtlsGREASEExtension with 0x00 body", spec.Extensions[len(spec.Extensions)-1])
++	}
++
++	var (
++		sni       *SNIExtension
++		curves    *SupportedCurvesExtension
++		points    *SupportedPointsExtension
++		keyShares *KeyShareExtension
++		sigAlgs   *SignatureAlgorithmsExtension
++		alpn      *ALPNExtension
++		alpsNew   *ApplicationSettingsExtensionNew
++		compress  *UtlsCompressCertExtension
++		versions  *SupportedVersionsExtension
++		pskModes  *PSKKeyExchangeModesExtension
++		reneg     *RenegotiationInfoExtension
++		greaseECH *GREASEEncryptedClientHelloExtension
++	)
++	for _, ext := range spec.Extensions {
++		switch e := ext.(type) {
++		case *GenericExtension:
++			t.Fatalf("unexpected GenericExtension %#04x", e.Id)
++		case *TrustAnchorsExtension:
++			t.Fatal("Edge 158 raw capture must not include TrustAnchorsExtension")
++		case *SNIExtension:
++			sni = e
++		case *SupportedCurvesExtension:
++			curves = e
++		case *SupportedPointsExtension:
++			points = e
++		case *KeyShareExtension:
++			keyShares = e
++		case *SignatureAlgorithmsExtension:
++			sigAlgs = e
++		case *ALPNExtension:
++			alpn = e
++		case *ApplicationSettingsExtensionNew:
++			alpsNew = e
++		case *UtlsCompressCertExtension:
++			compress = e
++		case *SupportedVersionsExtension:
++			versions = e
++		case *PSKKeyExchangeModesExtension:
++			pskModes = e
++		case *RenegotiationInfoExtension:
++			reneg = e
++		case *GREASEEncryptedClientHelloExtension:
++			greaseECH = e
++		}
++	}
++
++	if sni == nil || sni.ServerName != "" {
++		t.Fatalf("parsed SNIExtension = %#v, want empty ServerName until ApplyPreset", sni)
++	}
++	wantCurves := []CurveID{GREASE_PLACEHOLDER, X25519MLKEM768, X25519, CurveP256, CurveP384}
++	if curves == nil || !reflect.DeepEqual(curves.Curves, wantCurves) {
++		t.Fatalf("parsed SupportedCurves = %v, want %v", curves, wantCurves)
++	}
++	if points == nil || !bytes.Equal(points.SupportedPoints, []byte{0x00}) {
++		t.Fatalf("parsed SupportedPoints = %#v, want [0]", points)
++	}
++	wantShares := []KeyShare{
++		{Group: CurveID(GREASE_PLACEHOLDER), Data: []byte{0}},
++		{Group: X25519MLKEM768},
++		{Group: X25519},
++	}
++	if keyShares == nil || !reflect.DeepEqual(keyShares.KeyShares, wantShares) {
++		t.Fatalf("parsed KeyShares = %#v, want %#v", keyShares, wantShares)
++	}
++	wantSigAlgsTail := []SignatureScheme{
++		MLDSA44, MLDSA65, MLDSA87,
++		ECDSAWithP256AndSHA256, PSSWithSHA256, PKCS1WithSHA256,
++		ECDSAWithP384AndSHA384, PSSWithSHA384, PKCS1WithSHA384,
++		PSSWithSHA512, PKCS1WithSHA512,
++	}
++	if sigAlgs == nil || len(sigAlgs.SupportedSignatureAlgorithms) != 1+len(wantSigAlgsTail) {
++		t.Fatalf("parsed SignatureAlgorithms = %#v, want 12 schemes", sigAlgs)
++	}
++	if gotGrease := uint16(sigAlgs.SupportedSignatureAlgorithms[0]); gotGrease != 0x2a2a {
++		t.Fatalf("parsed signature algorithm GREASE = %#04x, want 0x2a2a", gotGrease)
++	}
++	if !reflect.DeepEqual(sigAlgs.SupportedSignatureAlgorithms[1:], wantSigAlgsTail) {
++		t.Fatalf("parsed signature algorithms tail = %v, want %v", sigAlgs.SupportedSignatureAlgorithms[1:], wantSigAlgsTail)
++	}
++	if alpn == nil || !reflect.DeepEqual(alpn.AlpnProtocols, []string{"h2", "http/1.1"}) {
++		t.Fatalf("parsed ALPN = %#v, want [h2 http/1.1]", alpn)
++	}
++	if alpsNew == nil || !reflect.DeepEqual(alpsNew.SupportedProtocols, []string{"h2"}) {
++		t.Fatalf("parsed ApplicationSettingsExtensionNew = %#v, want [h2]", alpsNew)
++	}
++	if compress == nil || !reflect.DeepEqual(compress.Algorithms, []CertCompressionAlgo{CertCompressionBrotli}) {
++		t.Fatalf("parsed CompressCert = %#v, want [brotli]", compress)
++	}
++	if versions == nil || !reflect.DeepEqual(versions.Versions, []uint16{GREASE_PLACEHOLDER, VersionTLS13, VersionTLS12}) {
++		t.Fatalf("parsed SupportedVersions = %#v, want [GREASE TLS1.3 TLS1.2]", versions)
++	}
++	if pskModes == nil || !reflect.DeepEqual(pskModes.Modes, []uint8{PskModeDHE}) {
++		t.Fatalf("parsed PSKModes = %#v, want [1]", pskModes)
++	}
++	if reneg == nil || reneg.Renegotiation != RenegotiateOnceAsClient {
++		t.Fatalf("parsed RenegotiationInfo = %#v, want RenegotiateOnceAsClient", reneg)
++	}
++	wantECHSuites := []HPKESymmetricCipherSuite{{KdfId: dicttls.HKDF_SHA256, AeadId: dicttls.AEAD_AES_128_GCM}}
++	if greaseECH == nil ||
++		!reflect.DeepEqual(greaseECH.CandidateCipherSuites, wantECHSuites) ||
++		!reflect.DeepEqual(greaseECH.CandidatePayloadLens, []uint16{160}) ||
++		len(greaseECH.EncapsulatedKey) != 32 {
++		t.Fatalf("parsed GREASE ECH = %#v", greaseECH)
++	}
++
++	c1, c2 := net.Pipe()
++	uconn := UClient(c1, &Config{ServerName: "example.com", Rand: constByteReader(0x40)}, HelloCustom)
++	err = uconn.ApplyPreset(spec)
++	if err == nil {
++		err = uconn.BuildHandshakeState()
++	}
++	_ = c1.Close()
++	_ = c2.Close()
++	if err != nil {
++		t.Fatalf("ApplyPreset/BuildHandshakeState failed: %v", err)
++	}
++	if len(uconn.HandshakeState.Hello.Raw) != len(rawRecord)-5 {
++		t.Fatalf("rebuilt ClientHello len = %d, want %d", len(uconn.HandshakeState.Hello.Raw), len(rawRecord)-5)
++	}
++	var rebuiltSigAlgs *SignatureAlgorithmsExtension
++	var rebuiltSNI *SNIExtension
++	for _, ext := range uconn.Extensions {
++		switch e := ext.(type) {
++		case *SignatureAlgorithmsExtension:
++			rebuiltSigAlgs = e
++		case *SNIExtension:
++			rebuiltSNI = e
++		}
++	}
++	if rebuiltSNI == nil || rebuiltSNI.ServerName != "example.com" {
++		t.Fatalf("rebuilt SNI = %#v, want example.com", rebuiltSNI)
++	}
++	if rebuiltSigAlgs == nil || len(rebuiltSigAlgs.SupportedSignatureAlgorithms) == 0 {
++		t.Fatalf("rebuilt SignatureAlgorithmsExtension = %#v", rebuiltSigAlgs)
++	}
++	if got := rebuiltSigAlgs.SupportedSignatureAlgorithms[0]; got != SignatureScheme(0x4a4a) {
++		t.Fatalf("rebuilt signature algorithm GREASE = %#04x, want 0x4a4a", uint16(got))
++	}
++
++	clientConn, serverConn := net.Pipe()
++	defer clientConn.Close()
++	defer serverConn.Close()
++	serverConfig := testConfig.Clone()
++	serverConfig.MinVersion = VersionTLS13
++	server := Server(serverConn, serverConfig)
++	client := UClient(clientConn, &Config{
++		ServerName:         "example.com",
++		InsecureSkipVerify: true,
++	}, HelloCustom)
++	if err := client.ApplyPreset(spec); err != nil {
++		t.Fatalf("client ApplyPreset failed: %v", err)
++	}
++	serverErr := make(chan error, 1)
++	go func() { serverErr <- server.Handshake() }()
++	if err := client.Handshake(); err != nil {
++		t.Fatalf("client handshake failed: %v", err)
++	}
++	if err := <-serverErr; err != nil {
++		t.Fatalf("server handshake failed: %v", err)
++	}
++	if got := client.ConnectionState().Version; got != VersionTLS13 {
++		t.Fatalf("negotiated TLS version = %#04x, want %#04x", got, VersionTLS13)
++	}
++}
+diff --git a/u_parrots.go b/u_parrots.go
+index 30ac556..a2321cf 100644
+--- a/u_parrots.go
++++ b/u_parrots.go
+@@ -963,6 +963,19 @@ func utlsIdToSpec(id ClientHelloID) (ClientHelloSpec, error) {
+ 				&UtlsGREASEExtension{},
+ 			}),
+ 		}, nil
++	case HelloEdge_157, HelloEdge_158:
++		spec, err := utlsIdToSpec(HelloChrome_155)
++		if err != nil {
++			return spec, err
++		}
++		extensions := make([]TLSExtension, 0, len(spec.Extensions))
++		for _, extension := range spec.Extensions {
++			if _, ok := extension.(*TrustAnchorsExtension); !ok {
++				extensions = append(extensions, extension)
++			}
++		}
++		spec.Extensions = extensions
++		return spec, nil
+ 	case HelloChrome_155, HelloChrome_156, HelloChrome_157, HelloChrome_158, HelloChrome_159:
+ 		return ClientHelloSpec{
+ 			CipherSuites: []uint16{

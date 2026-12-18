@@ -1,16 +1,16 @@
-Add Chrome 155 through 158 ClientHello profiles
+Add Chrome 155 through 159 ClientHello profiles
 
 This series targets MetaCubeX/utls v1.9.0-alpha.1.
 
 Use one Chrome 155-based ClientHello spec for HelloChrome_155,
-HelloChrome_156, HelloChrome_157, and HelloChrome_158. Set HelloChrome_Auto
-to HelloChrome_158. Add trust_anchors (0xca34) with a snapshot of 28 Chrome
-Root Store IDs, and replace the signature-scheme GREASE placeholder per
-connection. This patch adds the advertised ML-DSA scheme IDs. Patch 0007
-provides TLS verification on Go 1.27 and later.
+HelloChrome_156, HelloChrome_157, HelloChrome_158, and HelloChrome_159.
+Set HelloChrome_Auto to HelloChrome_159. Add trust_anchors (0xca34) with
+a snapshot of 28 Chrome Root Store IDs, and replace the signature-scheme
+GREASE placeholder per connection. This patch adds the advertised ML-DSA
+scheme IDs. Patch 0007 provides TLS verification on Go 1.27 and later.
 
 Checked locally against live ClientHello captures from Google Chrome
-158.0.8127.89 on Windows.
+158.0.8127.89 and 159.0.8154.108 on Windows.
 
 MetaCubeX/utls #14 adds a separate opt-in Chrome 158 profile with the
 experimental server-padding request (0x12e0) from its 158.0.8127.88 capture.
@@ -247,25 +247,25 @@ index 0000000..06738ce
 +	}
 +}
 +
-+func TestChrome158ProfileAndTrustAnchors(t *testing.T) {
-+	if HelloChrome_Auto != HelloChrome_158 {
-+		t.Fatalf("HelloChrome_Auto = %s, want %s", HelloChrome_Auto.Str(), HelloChrome_158.Str())
++func TestChrome159ProfileAndTrustAnchors(t *testing.T) {
++	if HelloChrome_Auto != HelloChrome_159 {
++		t.Fatalf("HelloChrome_Auto = %s, want %s", HelloChrome_Auto.Str(), HelloChrome_159.Str())
 +	}
 +
-+	spec158, err := UTLSIdToSpec(HelloChrome_158)
++	spec159, err := UTLSIdToSpec(HelloChrome_159)
 +	if err != nil {
 +		t.Fatal(err)
 +	}
-+	for _, id := range []ClientHelloID{HelloChrome_155, HelloChrome_156, HelloChrome_157} {
++	for _, id := range []ClientHelloID{HelloChrome_155, HelloChrome_156, HelloChrome_157, HelloChrome_158} {
 +		spec, err := UTLSIdToSpec(id)
 +		if err != nil {
 +			t.Fatalf("%s: %v", id.Str(), err)
 +		}
-+		assertSpecMatchesExcept(t, spec, spec158, nil)
++		assertSpecMatchesExcept(t, spec, spec159, nil)
 +		assertSigAlgGREASEReplaced(t, id)
 +	}
 +
-+	uconn := buildTestClientHello(t, HelloChrome_158)
++	uconn := buildTestClientHello(t, HelloChrome_159)
 +
 +	var sigAlgs *SignatureAlgorithmsExtension
 +	var trustAnchors *TrustAnchorsExtension
@@ -287,7 +287,7 @@ index 0000000..06738ce
 +	if !isGREASEUint16(greaseScheme) {
 +		t.Fatalf("signature algorithm GREASE is invalid: %#04x", greaseScheme)
 +	}
-+	assertSigAlgGREASEReplaced(t, HelloChrome_158)
++	assertSigAlgGREASEReplaced(t, HelloChrome_159)
 +	wantMLDSA := []SignatureScheme{MLDSA44, MLDSA65, MLDSA87}
 +	for i, scheme := range wantMLDSA {
 +		if got := sigAlgs.SupportedSignatureAlgorithms[i+1]; got != scheme {
@@ -337,7 +337,7 @@ index 0000000..06738ce
 +
 +	fp := &Fingerprinter{}
 +	if _, err := fp.FingerprintClientHello(record); err != nil {
-+		t.Fatalf("Fingerprinter failed on HelloChrome_158 without AllowBluntMimicry: %v", err)
++		t.Fatalf("Fingerprinter failed on HelloChrome_159 without AllowBluntMimicry: %v", err)
 +	}
 +
 +	spec, err := UTLSIdToSpec(HelloChrome_155)
@@ -423,11 +423,11 @@ index 770507c..efaeb1e 100644
  	HelloFirefox_148  = ClientHelloID{helloFirefox, "148", nil, nil}
  
 -	HelloChrome_Auto        = HelloChrome_133
-+	HelloChrome_Auto        = HelloChrome_158
++	HelloChrome_Auto        = HelloChrome_159
  	HelloChrome_58          = ClientHelloID{helloChrome, "58", nil, nil}
  	HelloChrome_62          = ClientHelloID{helloChrome, "62", nil, nil}
  	HelloChrome_70          = ClientHelloID{helloChrome, "70", nil, nil}
-@@ -645,6 +646,13 @@ var (
+@@ -645,6 +646,14 @@ var (
  	HelloChrome_131 = ClientHelloID{helloChrome, "131", nil, nil}
  	// Chrome w/ New ALPS codepoint
  	HelloChrome_133 = ClientHelloID{helloChrome, "133", nil, nil}
@@ -436,8 +436,9 @@ index 770507c..efaeb1e 100644
 +	HelloChrome_155 = ClientHelloID{helloChrome, "155", nil, nil}
 +	HelloChrome_156 = ClientHelloID{helloChrome, "156", nil, nil}
 +	HelloChrome_157 = ClientHelloID{helloChrome, "157", nil, nil}
-+	// Chrome 158 uses the shared Chrome 155-based ClientHello spec.
++	// Chrome 158 and 159 use the shared Chrome 155-based ClientHello spec.
 +	HelloChrome_158 = ClientHelloID{helloChrome, "158", nil, nil}
++	HelloChrome_159 = ClientHelloID{helloChrome, "159", nil, nil}
  
  	HelloIOS_Auto = HelloIOS_14
  	HelloIOS_11_1 = ClientHelloID{helloIOS, "111", nil, nil} // legacy "111" means 11.1
@@ -462,7 +463,7 @@ index 425ab6d..9daca2a 100644
  				&UtlsGREASEExtension{},
  			}),
  		}, nil
-+	case HelloChrome_155, HelloChrome_156, HelloChrome_157, HelloChrome_158:
++	case HelloChrome_155, HelloChrome_156, HelloChrome_157, HelloChrome_158, HelloChrome_159:
 +		return ClientHelloSpec{
 +			CipherSuites: []uint16{
 +				GREASE_PLACEHOLDER,

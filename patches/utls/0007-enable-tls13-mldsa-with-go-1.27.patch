@@ -96,7 +96,7 @@ index f26002e..2936273 100644
  		return fmt.Errorf("tls: unsupported certificate key (%T)", pub)
  	}
 diff --git a/common.go b/common.go
-index ad7cf77..165f83f 100644
+index ad7cf77..a471ba3 100644
 --- a/common.go
 +++ b/common.go
 @@ -28,6 +28,7 @@ import (
@@ -153,12 +153,26 @@ index ad7cf77..165f83f 100644
  	}
  
 +	if isMLDSASignatureScheme(s) {
-+		return !mldsa.Supported || (!isCert && version < VersionTLS13)
++		return !mldsa.Supported || version < VersionTLS13
 +	}
 +
  	// For the _cert extension we include all algorithms, including SHA-1 and
  	// PKCS#1 v1.5, because it's more likely that something on our side will be
  	// willing to accept a *-with-SHA1 certificate (e.g. with a custom
+@@ -1892,9 +1909,12 @@ func isDisabledSignatureAlgorithm(version uint16, s SignatureScheme, isCert bool
+ 
+ // supportedSignatureAlgorithmsCert returns the supported algorithms for
+ // signatures in certificates.
+-func supportedSignatureAlgorithmsCert() []SignatureScheme {
++func supportedSignatureAlgorithmsCert(minVers, maxVers uint16) []SignatureScheme {
+ 	sigAlgs := defaultSupportedSignatureAlgorithms()
+ 	return slices.DeleteFunc(sigAlgs, func(s SignatureScheme) bool {
++		if isMLDSASignatureScheme(s) {
++			return isDisabledSignatureAlgorithm(maxVers, s, true)
++		}
+ 		return isDisabledSignatureAlgorithm(0, s, true)
+ 	})
+ }
 diff --git a/defaults.go b/defaults.go
 index 807bc1f..646fb47 100644
 --- a/defaults.go
@@ -174,7 +188,7 @@ index 807bc1f..646fb47 100644
  		ECDSAWithP256AndSHA256,
  		Ed25519,
 diff --git a/handshake_client.go b/handshake_client.go
-index 7806e5d..df612e3 100644
+index 7806e5d..f15481e 100644
 --- a/handshake_client.go
 +++ b/handshake_client.go
 @@ -24,6 +24,7 @@ import (
@@ -185,15 +199,17 @@ index 7806e5d..df612e3 100644
  	"github.com/metacubex/utls/internal/tls13"
  )
  
-@@ -123,7 +124,7 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
+@@ -123,8 +124,8 @@ func (c *Conn) makeClientHello() (*clientHelloMsg, *keySharePrivateKeys, *echCli
  	}
  
  	if maxVersion >= VersionTLS12 {
 -		hello.supportedSignatureAlgorithms = supportedSignatureAlgorithms(minVersion)
+-		hello.supportedSignatureAlgorithmsCert = supportedSignatureAlgorithmsCert()
 +		hello.supportedSignatureAlgorithms = supportedSignatureAlgorithmsForRange(minVersion, maxVersion)
- 		hello.supportedSignatureAlgorithmsCert = supportedSignatureAlgorithmsCert()
++		hello.supportedSignatureAlgorithmsCert = supportedSignatureAlgorithmsCert(minVersion, maxVersion)
  	}
  
+ 	var keyShareKeys *keySharePrivateKeys
 @@ -1274,7 +1275,11 @@ func (c *Conn) verifyServerCertificate(certificates [][]byte) error {
  
  	switch certs[0].PublicKey.(type) {
@@ -207,6 +223,19 @@ index 7806e5d..df612e3 100644
  	default:
  		c.sendAlert(alertUnsupportedCertificate)
  		return fmt.Errorf("tls: server's certificate contains an unsupported type of public key: %T", certs[0].PublicKey)
+diff --git a/handshake_server_tls13.go b/handshake_server_tls13.go
+index 833d11d..4cddc9e 100644
+--- a/handshake_server_tls13.go
++++ b/handshake_server_tls13.go
+@@ -868,7 +868,7 @@ func (hs *serverHandshakeStateTLS13) sendServerCertificate() error {
+ 		certReq.ocspStapling = true
+ 		certReq.scts = true
+ 		certReq.supportedSignatureAlgorithms = supportedSignatureAlgorithms(c.vers)
+-		certReq.supportedSignatureAlgorithmsCert = supportedSignatureAlgorithmsCert()
++		certReq.supportedSignatureAlgorithmsCert = supportedSignatureAlgorithmsCert(c.vers, c.vers)
+ 		if c.config.ClientCAs != nil {
+ 			certReq.certificateAuthorities = c.config.ClientCAs.Subjects()
+ 		}
 diff --git a/internal/mldsa/mldsa_go127.go b/internal/mldsa/mldsa_go127.go
 new file mode 100644
 index 0000000..285605e
@@ -311,10 +340,10 @@ index 0000000..154dc8d
 +func Verify(*PublicKey, []byte, []byte, *Options) error { return errUnsupported }
 diff --git a/mldsa_go127_test.go b/mldsa_go127_test.go
 new file mode 100644
-index 0000000..9bc28f1
+index 0000000..8d54ed8
 --- /dev/null
 +++ b/mldsa_go127_test.go
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,144 @@
 +//go:build go1.27
 +
 +package tls
@@ -325,6 +354,8 @@ index 0000000..9bc28f1
 +	"crypto/x509"
 +	"encoding/pem"
 +	"math/big"
++	"net"
++	"reflect"
 +	"testing"
 +	"time"
 +
@@ -409,6 +440,54 @@ index 0000000..9bc28f1
 +		})
 +	}
 +}
++
++func TestMLDSASignatureAlgorithmsCertVersionRange(t *testing.T) {
++	if fips140tls.Required() {
++		t.Skip("ML-DSA is outside the current uTLS FIPS allowlist")
++	}
++	want := []SignatureScheme{MLDSA44, MLDSA65, MLDSA87}
++
++	hasMLDSA := func(schemes []SignatureScheme) bool {
++		var got []SignatureScheme
++		for _, s := range schemes {
++			if isMLDSASignatureScheme(s) {
++				got = append(got, s)
++			}
++		}
++		return len(got) > 0
++	}
++
++	c1, s1 := net.Pipe()
++	defer c1.Close()
++	defer s1.Close()
++	tls12Conn := Client(c1, &Config{ServerName: "review", MaxVersion: VersionTLS12})
++	hello12, _, _, err := tls12Conn.makeClientHello()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if hasMLDSA(hello12.supportedSignatureAlgorithms) || hasMLDSA(hello12.supportedSignatureAlgorithmsCert) {
++		t.Fatalf("TLS 1.2 client unexpectedly advertised ML-DSA: sig=%v cert=%v",
++			hello12.supportedSignatureAlgorithms, hello12.supportedSignatureAlgorithmsCert)
++	}
++
++	c2, s2 := net.Pipe()
++	defer c2.Close()
++	defer s2.Close()
++	tls13Conn := Client(c2, &Config{ServerName: "review", MaxVersion: VersionTLS13})
++	hello13, _, _, err := tls13Conn.makeClientHello()
++	if err != nil {
++		t.Fatal(err)
++	}
++	var gotCert []SignatureScheme
++	for _, s := range hello13.supportedSignatureAlgorithmsCert {
++		if isMLDSASignatureScheme(s) {
++			gotCert = append(gotCert, s)
++		}
++	}
++	if !reflect.DeepEqual(gotCert, want) {
++		t.Fatalf("TLS 1.3 supportedSignatureAlgorithmsCert ML-DSA = %v, want %v", gotCert, want)
++	}
++}
 diff --git a/tls.go b/tls.go
 index ac979a1..88a0ba5 100644
 --- a/tls.go
@@ -447,13 +526,14 @@ index ac979a1..88a0ba5 100644
  		default:
  			return nil, errors.New("tls: found unknown private key type in PKCS#8 wrapping")
 diff --git a/u_browser_profiles_test.go b/u_browser_profiles_test.go
-index 9e6d763..65de6e9 100644
+index ff4f02f..df93d6c 100644
 --- a/u_browser_profiles_test.go
 +++ b/u_browser_profiles_test.go
-@@ -279,6 +279,28 @@ func TestShuffleChromeTLSExtensions(t *testing.T) {
+@@ -588,3 +588,25 @@ func TestFirefox162HandshakesAndSessionCache(t *testing.T) {
+ 		server.Close()
  	}
  }
- 
++
 +func TestBrowserMLDSASignatureAlgorithmsOnWire(t *testing.T) {
 +	want := []SignatureScheme{MLDSA44, MLDSA65, MLDSA87}
 +	for _, id := range []ClientHelloID{HelloChrome_Auto, HelloEdge_Auto} {
@@ -475,20 +555,18 @@ index 9e6d763..65de6e9 100644
 +		})
 +	}
 +}
-+
- func TestEdge157Profile(t *testing.T) {
- 	if HelloEdge_Auto != HelloEdge_157 {
- 		t.Fatalf("HelloEdge_Auto = %s, want %s", HelloEdge_Auto.Str(), HelloEdge_157.Str())
 diff --git a/u_handshake_client.go b/u_handshake_client.go
-index 790a003..4460c22 100644
+index 790a003..b6935b3 100644
 --- a/u_handshake_client.go
 +++ b/u_handshake_client.go
-@@ -250,7 +250,7 @@ func (c *Conn) makeClientHelloForApplyPreset() (*clientHelloMsg, *keySharePrivat
+@@ -250,8 +250,8 @@ func (c *Conn) makeClientHelloForApplyPreset() (*clientHelloMsg, *keySharePrivat
  	}
  
  	if maxVersion >= VersionTLS12 {
 -		hello.supportedSignatureAlgorithms = supportedSignatureAlgorithms(minVersion)
+-		hello.supportedSignatureAlgorithmsCert = supportedSignatureAlgorithmsCert()
 +		hello.supportedSignatureAlgorithms = supportedSignatureAlgorithmsForRange(minVersion, maxVersion)
- 		hello.supportedSignatureAlgorithmsCert = supportedSignatureAlgorithmsCert()
++		hello.supportedSignatureAlgorithmsCert = supportedSignatureAlgorithmsCert(minVersion, maxVersion)
  	}
  
+ 	var keyShareKeys *keySharePrivateKeys

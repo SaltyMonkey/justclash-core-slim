@@ -3,10 +3,39 @@ Skip DEBUG event formatting when neither the terminal nor log subscribers need i
 Extended downstream version of upstream PR: https://github.com/MetaCubeX/mihomo/pull/3430
 Upstream commit: c369a9890d685bceca65106b740e568d96aaebc0
 
-Downstream extensions: guard remaining hot-path log.Debugln calls in
-component/sniffer, listener/sing_tun, and tunnel with log.DebugEnabled() so
-argument formatting and interface boxing are skipped when DEBUG is inactive.
+Downstream extensions: guard hot-path log.Debugln calls in listener/sing_tun
+and tunnel, and the sniffer calls that build address strings, with
+log.DebugEnabled() so those arguments are skipped when DEBUG is inactive.
 
+diff --git a/component/sniffer/dispatcher.go b/component/sniffer/dispatcher.go
+--- a/component/sniffer/dispatcher.go
++++ b/component/sniffer/dispatcher.go
+@@ -150,5 +150,7 @@ func (sd *Dispatcher) TCPSniff(conn *N.BufferedConn, metadata *C.Metadata) bool {
+ 				sd.cacheSniffFailed(metadata)
+ 			}
+-			log.Debugln("[Sniffer] All sniffing sniff failed with from [%s:%d] to [%s:%d]", metadata.SrcIP, metadata.SrcPort, metadata.String(), metadata.DstPort)
++			if log.DebugEnabled() {
++				log.Debugln("[Sniffer] All sniffing sniff failed with from [%s:%d] to [%s:%d]", metadata.SrcIP, metadata.SrcPort, metadata.String(), metadata.DstPort)
++			}
+ 			return false
+ 		}
+@@ -170,9 +172,11 @@ func replaceDomain(metadata *C.Metadata, host string, overrideDest bool) {
+ 	metadata.SniffHost = host
+ 	if overrideDest {
+-		log.Debugln("[Sniffer] Sniff %s [%s]-->[%s] success, replace domain [%s]-->[%s]",
+-			metadata.NetWork,
+-			metadata.SourceDetail(),
+-			metadata.RemoteAddress(),
+-			metadata.Host, host)
++		if log.DebugEnabled() {
++			log.Debugln("[Sniffer] Sniff %s [%s]-->[%s] success, replace domain [%s]-->[%s]",
++				metadata.NetWork,
++				metadata.SourceDetail(),
++				metadata.RemoteAddress(),
++				metadata.Host, host)
++		}
+ 		metadata.Host = host
+ 		metadata.DstIP = netip.Addr{}
 diff --git a/dns/client.go b/dns/client.go
 index 6362fe7eb9..f100833029 100644
 --- a/dns/client.go
@@ -132,7 +161,7 @@ new file mode 100644
 index 0000000000..8e4df409eb
 --- /dev/null
 +++ b/hub/route/log_interest_test.go
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,120 @@
 +package route
 +
 +import (
@@ -145,6 +174,33 @@ index 0000000000..8e4df409eb
 +	"github.com/metacubex/http/httptest"
 +	"github.com/metacubex/mihomo/log"
 +)
++
++// flushLogObservable drains any in-flight event emitted by earlier tests
++// (e.g. cachefile init) before subscribing a short-lived test stream.
++func flushLogObservable(t *testing.T) {
++	t.Helper()
++	prev := log.Level()
++	log.SetLevel(log.SILENT)
++	defer log.SetLevel(prev)
++
++	barrier := log.SubscribeLevel(log.ERROR)
++	defer log.UnSubscribe(barrier)
++
++	const token = "log-interest-barrier"
++	log.Errorln("%s", token)
++	deadline := time.NewTimer(time.Second)
++	defer deadline.Stop()
++	for {
++		select {
++		case ev := <-barrier:
++			if ev.Payload == token {
++				return
++			}
++		case <-deadline.C:
++			t.Fatal("timed out flushing prior log events")
++		}
++	}
++}
 +
 +type failedLogWriter struct {
 +	header  http.Header
@@ -162,6 +218,7 @@ index 0000000000..8e4df409eb
 +}
 +
 +func TestLogAPIInterestCleanup(t *testing.T) {
++	flushLogObservable(t)
 +	old := log.Level()
 +	log.SetLevel(log.ERROR)
 +	defer log.SetLevel(old)

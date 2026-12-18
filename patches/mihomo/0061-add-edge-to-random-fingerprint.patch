@@ -1,0 +1,103 @@
+Add edge to the random uTLS fingerprint pool
+
+Include "edge" (HelloEdge_Auto, weight 2) alongside "chrome" (13),
+"safari" (4), and "firefox" (1) in component/tls randomFingerprint
+(65% / 20% / 10% / 5%). HelloRandomized remains unchanged.
+
+diff --git a/component/tls/utls.go b/component/tls/utls.go
+index aac199a..f70cb09 100644
+--- a/component/tls/utls.go
++++ b/component/tls/utls.go
+@@ -59,12 +59,17 @@ func GetFingerprint(clientFingerprint string) (UClientHelloID, bool) {
+ 	}
+ }
+ 
+-var randomFingerprint = once.OnceValue(func() UClientHelloID {
+-	chooser, _ := weightedrand.NewChooser(
+-		weightedrand.NewChoice("chrome", 6),
+-		weightedrand.NewChoice("safari", 3),
+-		weightedrand.NewChoice("firefox", 1),
+-	)
++func randomFingerprintChoices() []weightedrand.Choice[string, int] {
++	return []weightedrand.Choice[string, int]{
++		weightedrand.NewChoice("chrome", 13),
++		weightedrand.NewChoice("safari", 4),
++		weightedrand.NewChoice("edge", 2),
++		weightedrand.NewChoice("firefox", 1),
++	}
++}
++
++var randomFingerprint = once.OnceValue(func() UClientHelloID {
++	chooser, _ := weightedrand.NewChooser(randomFingerprintChoices()...)
+ 	initClient := chooser.Pick()
+ 	log.Debugln("initial random HelloID:%s", initClient)
+ 	fingerprint, ok := fingerprints[initClient]
+diff --git a/component/tls/utls_test.go b/component/tls/utls_test.go
+new file mode 100644
+index 0000000..7d0ab1e
+--- /dev/null
++++ b/component/tls/utls_test.go
+@@ -0,0 +1,63 @@
++package tls
++
++import (
++	"math/rand"
++	"testing"
++
++	utls "github.com/metacubex/utls"
++	"github.com/mroth/weightedrand/v2"
++)
++
++func TestRandomFingerprintPoolIncludesEdge(t *testing.T) {
++	choices := randomFingerprintChoices()
++	wantWeights := map[string]int{
++		"chrome":  13,
++		"safari":  4,
++		"edge":    2,
++		"firefox": 1,
++	}
++	if len(choices) != len(wantWeights) {
++		t.Fatalf("randomFingerprintChoices len = %d, want %d", len(choices), len(wantWeights))
++	}
++	allowedStrs := make(map[string]bool, len(wantWeights))
++	for _, c := range choices {
++		wantW, ok := wantWeights[c.Item]
++		if !ok {
++			t.Fatalf("unexpected fingerprint in random pool: %q", c.Item)
++		}
++		if c.Weight != wantW {
++			t.Fatalf("weight[%q] = %d, want %d", c.Item, c.Weight, wantW)
++		}
++		fp, exists := fingerprints[c.Item]
++		if !exists {
++			t.Fatalf("random pool fingerprint %q missing from fingerprints map", c.Item)
++		}
++		allowedStrs[fp.Str()] = true
++	}
++
++	edgeID, ok := GetFingerprint("edge")
++	if !ok || edgeID.Str() != utls.HelloEdge_Auto.Str() {
++		t.Fatalf("GetFingerprint(\"edge\") = (%v, %v), want (%v, true)", edgeID, ok, utls.HelloEdge_Auto)
++	}
++
++	chooser, err := weightedrand.NewChooser(choices...)
++	if err != nil {
++		t.Fatalf("weightedrand.NewChooser failed: %v", err)
++	}
++	seen := make(map[string]bool, len(wantWeights))
++	rng := rand.New(rand.NewSource(1))
++	for i := 0; i < 200 && len(seen) < len(wantWeights); i++ {
++		seen[chooser.PickSource(rng)] = true
++	}
++	if !seen["edge"] {
++		t.Fatalf("chooser never picked \"edge\" from random pool: seen=%v", seen)
++	}
++
++	randomID, ok := GetFingerprint("random")
++	if !ok {
++		t.Fatal("GetFingerprint(\"random\") returned ok=false")
++	}
++	if !allowedStrs[randomID.Str()] {
++		t.Fatalf("GetFingerprint(\"random\") = %s, want one of %v", randomID.Str(), allowedStrs)
++	}
++}

@@ -1,0 +1,96 @@
+Exclude mihomo yq subcommand from slim builds with no_yq.
+
+Gate the embedded github.com/metacubex/yq/cmd CLI behind !no_yq so slim builds
+omit yq and its transitive dependencies while returning an explicit disabled
+error when invoked as `mihomo yq`. Non-slim builds retain yq support without
+requiring go.mod changes. Also defer flag.Parse() from init() to main() so
+package main unit tests work with go test.
+
+diff --git a/main.go b/main.go
+--- a/main.go
++++ b/main.go
+@@ -28,6 +28,5 @@ import (
+ 	"github.com/metacubex/mihomo/log"
+ 	"github.com/metacubex/mihomo/rules/provider"
+ 
+-	yq "github.com/metacubex/yq/cmd"
+ 	"go.uber.org/automaxprocs/maxprocs"
+ )
+@@ -74,9 +73,9 @@ func init() {
+ 	flag.BoolVar(&geodataMode, "m", false, "set geodata mode")
+ 	flag.BoolVar(&version, "v", false, "show current version of mihomo")
+ 	flag.BoolVar(&testConfig, "t", false, "test configuration and exit")
+-	flag.Parse()
+ }
+ 
+ func main() {
++	flag.Parse()
+ 	// Defensive programming: panic when code mistakenly calls net.DefaultResolver
+ 	net.DefaultResolver.PreferGo = true
+@@ -115,9 +114,7 @@ func main() {
+ 	}
+ 
+ 	if len(os.Args) > 1 && os.Args[1] == "yq" {
+-		command := yq.New()
+-		command.SetArgs(os.Args[2:])
+-		if err := command.Execute(); err != nil {
++		if err := runYQ(os.Args[2:]); err != nil {
+ 			os.Exit(1)
+ 		}
+ 		return
+diff --git a/main_yq.go b/main_yq.go
+new file mode 100644
+--- /dev/null
++++ b/main_yq.go
+@@ -0,0 +1,11 @@
++//go:build !no_yq
++
++package main
++
++import yq "github.com/metacubex/yq/cmd"
++
++func runYQ(args []string) error {
++	command := yq.New()
++	command.SetArgs(args)
++	return command.Execute()
++}
+diff --git a/main_yq_stub.go b/main_yq_stub.go
+new file mode 100644
+--- /dev/null
++++ b/main_yq_stub.go
+@@ -0,0 +1,16 @@
++//go:build no_yq
++
++package main
++
++import (
++	"errors"
++	"fmt"
++	"os"
++)
++
++var errYQDisabled = errors.New("yq subcommand is disabled in slim builds")
++
++func runYQ(_ []string) error {
++	fmt.Fprintln(os.Stderr, errYQDisabled)
++	return errYQDisabled
++}
+diff --git a/main_yq_stub_test.go b/main_yq_stub_test.go
+new file mode 100644
+--- /dev/null
++++ b/main_yq_stub_test.go
+@@ -0,0 +1,14 @@
++//go:build no_yq
++
++package main
++
++import (
++	"errors"
++	"testing"
++)
++
++func TestDisabledYQSubcommand(t *testing.T) {
++	if err := runYQ([]string{"--help"}); !errors.Is(err, errYQDisabled) {
++		t.Fatalf("runYQ returned %v, want %v", err, errYQDisabled)
++	}
++}

@@ -1,0 +1,160 @@
+Normalize Xray raw share-link network to tcp
+
+Map Xray's "raw" transport alias to Mihomo's "tcp" network in share-link
+conversion across VLESS, VMess (AEAD URI and legacy base64 JSON), and
+Trojan. Normalizing "raw" before fake-header checks also enables
+headerType=http handling on vless:// and vmess:// links while keeping
+omitted Trojan network fields unset.
+
+diff --git a/common/convert/converter.go b/common/convert/converter.go
+index 3861c79..b7cfe8c 100644
+--- a/common/convert/converter.go
++++ b/common/convert/converter.go
+@@ -184,7 +184,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+ 				trojan["alpn"] = strings.Split(alpn, ",")
+ 			}
+ 
+-			network := strings.ToLower(query.Get("type"))
++			network := normalizeShareNetwork(query.Get("type"))
+ 			if network != "" {
+ 				trojan["network"] = network
+ 			}
+@@ -311,7 +311,7 @@ func ConvertsV2Ray(buf []byte) ([]map[string]any, error) {
+ 
+ 			network, ok := values["net"].(string)
+ 			if ok {
+-				network = strings.ToLower(network)
++				network = normalizeShareNetwork(network)
+ 				if values["type"] == "http" {
+ 					network = "http"
+ 				} else if network == "http" {
+diff --git a/common/convert/raw_network_test.go b/common/convert/raw_network_test.go
+new file mode 100644
+index 0000000..7c11f80
+--- /dev/null
++++ b/common/convert/raw_network_test.go
+@@ -0,0 +1,95 @@
++package convert_test
++
++import (
++	"encoding/base64"
++	"testing"
++
++	"github.com/metacubex/mihomo/adapter"
++	. "github.com/metacubex/mihomo/common/convert"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestConvertsV2RayRawNetwork(t *testing.T) {
++	t.Run("vless raw", func(t *testing.T) {
++		link := "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?security=reality&type=raw&fp=chrome&pbk=ppQ9FwLrLIa0AOrp1WvcyiaQ37vg2WSy_CD4bIdiTUw&sid=6ba85179&sni=example.com#vless-raw"
++		proxies, err := ConvertsV2Ray([]byte(link))
++		require.NoError(t, err)
++		require.Len(t, proxies, 1)
++		assert.Equal(t, "tcp", proxies[0]["network"])
++
++		_, err = adapter.ParseProxy(proxies[0])
++		require.NoError(t, err)
++	})
++
++	t.Run("vless raw http header", func(t *testing.T) {
++		link := "vless://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?security=tls&type=RAW&headerType=http&host=cdn.example.com&path=%2Fedge&method=POST#vless-raw-http"
++		proxies, err := ConvertsV2Ray([]byte(link))
++		require.NoError(t, err)
++		require.Len(t, proxies, 1)
++		assert.Equal(t, "http", proxies[0]["network"])
++		assert.Equal(t, map[string]any{
++			"method": "POST",
++			"path":   []string{"/edge"},
++			"headers": map[string]any{
++				"Host": []string{"cdn.example.com"},
++			},
++		}, proxies[0]["http-opts"])
++
++		_, err = adapter.ParseProxy(proxies[0])
++		require.NoError(t, err)
++	})
++
++	t.Run("vmess aead raw", func(t *testing.T) {
++		link := "vmess://b831381d-6324-4d53-ad4f-8cda48b30811@example.com:443?security=tls&type=raw#vmess-aead-raw"
++		proxies, err := ConvertsV2Ray([]byte(link))
++		require.NoError(t, err)
++		require.Len(t, proxies, 1)
++		assert.Equal(t, "tcp", proxies[0]["network"])
++
++		_, err = adapter.ParseProxy(proxies[0])
++		require.NoError(t, err)
++	})
++
++	t.Run("vmess base64 raw", func(t *testing.T) {
++		for _, tc := range []struct {
++			name        string
++			headerType  string
++			wantNetwork string
++		}{
++			{"plain", "none", "tcp"},
++			{"http", "http", "http"},
++		} {
++			t.Run(tc.name, func(t *testing.T) {
++				payload := `{"v":"2","ps":"vmess-raw","add":"example.com","port":"443",` +
++					`"id":"b831381d-6324-4d53-ad4f-8cda48b30811","aid":"0","scy":"auto",` +
++					`"net":"raw","type":"` + tc.headerType + `","host":"cdn.example.com","path":"/edge","tls":"tls"}`
++				link := "vmess://" + base64.StdEncoding.EncodeToString([]byte(payload))
++				proxies, err := ConvertsV2Ray([]byte(link))
++				require.NoError(t, err)
++				require.Len(t, proxies, 1)
++				assert.Equal(t, tc.wantNetwork, proxies[0]["network"])
++
++				_, err = adapter.ParseProxy(proxies[0])
++				require.NoError(t, err)
++			})
++		}
++	})
++
++	t.Run("trojan raw and omitted", func(t *testing.T) {
++		proxies, err := ConvertsV2Ray([]byte("trojan://secret@example.com:443?security=tls&type=raw#trojan-raw"))
++		require.NoError(t, err)
++		require.Len(t, proxies, 1)
++		assert.Equal(t, "tcp", proxies[0]["network"])
++		_, err = adapter.ParseProxy(proxies[0])
++		require.NoError(t, err)
++
++		proxies, err = ConvertsV2Ray([]byte("trojan://secret@example.com:443?security=tls#trojan-default"))
++		require.NoError(t, err)
++		require.Len(t, proxies, 1)
++		assert.NotContains(t, proxies[0], "network")
++		_, err = adapter.ParseProxy(proxies[0])
++		require.NoError(t, err)
++	})
++}
+diff --git a/common/convert/v.go b/common/convert/v.go
+index 0809186..2f414b8 100644
+--- a/common/convert/v.go
++++ b/common/convert/v.go
+@@ -9,6 +9,15 @@ import (
+ 	"strings"
+ )
+ 
++// normalizeShareNetwork maps Xray's raw transport name to mihomo's tcp network.
++func normalizeShareNetwork(network string) string {
++	network = strings.ToLower(network)
++	if network == "raw" {
++		return "tcp"
++	}
++	return network
++}
++
+ func handleVShareLink(names map[string]int, url *url.URL, scheme string, proxy map[string]any) error {
+ 	// Xray VMessAEAD / VLESS share link standard
+ 	// https://github.com/XTLS/Xray-core/discussions/716
+@@ -64,7 +73,7 @@ func handleVShareLink(names map[string]int, url *url.URL, scheme string, proxy m
+ 		proxy["xudp"] = true
+ 	}
+ 
+-	network := strings.ToLower(query.Get("type"))
++	network := normalizeShareNetwork(query.Get("type"))
+ 	if network == "" {
+ 		network = "tcp"
+ 	}

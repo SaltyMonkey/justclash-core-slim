@@ -1,0 +1,1152 @@
+Fix ECH, session resumption, decompressCert, key update, cert.Leaf, and readAtLeast
+
+This patch targets MetaCubeX/utls v1.9.0-alpha.1 after patches 0001 through 0007.
+
+Port targeted bug fixes from Medium1992/mihomo-proxy-ros upstream.patch:
+- Check errors and restore old ECH extension via defer in UConn.MarshalClientHello /
+  computeAndUpdateOuterECHExtension, reject real PSK with custom ECH, fix ECH inner
+  padding accumulation (+=), skip export-only AEAD 0xFFFF, and honor parseECHConfig skip.
+- Validate session verifiedChains in loadSession even when dnsName is empty, and honor
+  InsecureSkipTimeVerify during resumption chain checks.
+- Read compressed certificate streams through EOF in decompressCert and reject trailing data.
+- Pass lock state into setReadTrafficSecret from handleKeyUpdate to avoid an alert deadlock
+  while c.out is locked, and reset retryCount only on state-advancing records.
+- Populate cert.Leaf in X509KeyPair.
+- Replace Conn.readFromUntil's heap-allocated &atLeastReader{} + bytes.Buffer.ReadFrom
+  with bytes.Buffer.AvailableBuffer() on Go 1.21+ (u_readfrom_go121.go / u_readfrom_go120.go).
+
+Source: https://github.com/Medium1992/mihomo-proxy-ros/blob/main/core_patches/utls/upstream.patch
+
+diff --git a/conn.go b/conn.go
+index 1bb40f7..e259fca 100644
+--- a/conn.go
++++ b/conn.go
+@@ -747,7 +747,7 @@ func (c *Conn) readRecordOrCCS(expectChangeCipherSpec bool) error {
+ 		return c.in.setErrorLocked(c.sendAlert(alertUnexpectedMessage))
+ 	}
+ 
+-	if typ != recordTypeAlert && typ != recordTypeChangeCipherSpec && len(data) > 0 {
++	if (typ == recordTypeApplicationData || (typ == recordTypeHandshake && !handshakeComplete)) && len(data) > 0 {
+ 		// This is a state-advancing message: reset the retry count.
+ 		c.retryCount = 0
+ 	}
+@@ -851,29 +851,6 @@ func (c *Conn) retryReadRecord(expectChangeCipherSpec bool) error {
+ 	return c.readRecordOrCCS(expectChangeCipherSpec)
+ }
+ 
+-// atLeastReader reads from R, stopping with EOF once at least N bytes have been
+-// read. It is different from an io.LimitedReader in that it doesn't cut short
+-// the last Read call, and in that it considers an early EOF an error.
+-type atLeastReader struct {
+-	R io.Reader
+-	N int64
+-}
+-
+-func (r *atLeastReader) Read(p []byte) (int, error) {
+-	if r.N <= 0 {
+-		return 0, io.EOF
+-	}
+-	n, err := r.R.Read(p)
+-	r.N -= int64(n) // won't underflow unless len(p) >= n > 9223372036854775809
+-	if r.N > 0 && err == io.EOF {
+-		return n, io.ErrUnexpectedEOF
+-	}
+-	if r.N <= 0 && err == nil {
+-		return n, io.EOF
+-	}
+-	return n, err
+-}
+-
+ // readFromUntil reads from r into c.rawInput until c.rawInput contains
+ // at least n bytes or else returns an error.
+ func (c *Conn) readFromUntil(r io.Reader, n int) error {
+@@ -881,12 +858,9 @@ func (c *Conn) readFromUntil(r io.Reader, n int) error {
+ 		return nil
+ 	}
+ 	needs := n - c.rawInput.Len()
+-	// There might be extra input waiting on the wire. Make a best effort
+-	// attempt to fetch it so that it can be used in (*Conn).Read to
+-	// "predict" closeNotify alerts.
+-	c.rawInput.Grow(needs + bytes.MinRead)
+-	_, err := c.rawInput.ReadFrom(&atLeastReader{r, int64(needs)})
+-	return err
++	// readAtLeast lives in u_readfrom_go121.go (using bytes.Buffer.AvailableBuffer
++	// from Go 1.21) and u_readfrom_go120.go (legacy fallback).
++	return readAtLeast(&c.rawInput, r, needs)
+ }
+ 
+ // sendAlertLocked sends a TLS alert message.
+@@ -1442,7 +1416,7 @@ func (c *Conn) handleKeyUpdate(keyUpdate *keyUpdateMsg) error {
+ 	}
+ 
+ 	newSecret := cipherSuite.nextTrafficSecret(c.in.trafficSecret)
+-	if err := c.setReadTrafficSecret(cipherSuite, QUICEncryptionLevelInitial, newSecret); err != nil {
++	if err := c.setReadTrafficSecret(cipherSuite, QUICEncryptionLevelInitial, newSecret, keyUpdate.updateRequested); err != nil {
+ 		return err
+ 	}
+ 
+@@ -1781,12 +1755,16 @@ func (c *Conn) VerifyHostname(host string) error {
+ // setReadTrafficSecret sets the read traffic secret for the given encryption level. If
+ // being called at the same time as setWriteTrafficSecret, the caller must ensure the call
+ // to setWriteTrafficSecret happens first so any alerts are sent at the write level.
+-func (c *Conn) setReadTrafficSecret(suite *cipherSuiteTLS13, level QUICEncryptionLevel, secret []byte) error {
++func (c *Conn) setReadTrafficSecret(suite *cipherSuiteTLS13, level QUICEncryptionLevel, secret []byte, locked bool) error {
+ 	// Ensure that there are no buffered handshake messages before changing the
+ 	// read keys, since that can cause messages to be parsed that were encrypted
+ 	// using old keys which are no longer appropriate.
+ 	if c.hand.Len() != 0 {
+-		c.sendAlert(alertUnexpectedMessage)
++		if locked {
++			c.sendAlertLocked(alertUnexpectedMessage)
++		} else {
++			c.sendAlert(alertUnexpectedMessage)
++		}
+ 		return errors.New("tls: handshake buffer not empty before setting read traffic secret")
+ 	}
+ 	c.in.setTrafficSecret(suite, level, secret)
+diff --git a/ech.go b/ech.go
+index e8ed89a..96d19ba 100644
+--- a/ech.go
++++ b/ech.go
+@@ -184,6 +184,10 @@ func pickECHConfig(list []echConfig) (*echConfig, hpke.PublicKey, hpke.KDF, hpke
+ 			if err != nil {
+ 				continue
+ 			}
++			// 0xFFFF is an export-only AEAD that cannot seal/open ClientHelloInner.
++			if cs.AEADID == 0xFFFF {
++				continue
++			}
+ 			aead, err := hpke.NewAEAD(cs.AEADID)
+ 			if err != nil {
+ 				continue
+@@ -218,7 +222,7 @@ func encodeInnerClientHelloReorderOuterExts(inner *clientHelloMsg, maxNameLength
+ 	} else {
+ 		paddingLen = maxNameLength + 9
+ 	}
+-	paddingLen = 31 - ((len(h) + paddingLen - 1) % 32)
++	paddingLen += 31 - ((len(h) + paddingLen - 1) % 32)
+ 
+ 	return append(h, make([]byte, paddingLen)...), nil
+ }
+@@ -581,7 +585,7 @@ func (c *Conn) processECHClientHello(outer *clientHelloMsg, echKeys []EncryptedC
+ 
+ 	for _, echKey := range echKeys {
+ 		skip, config, err := parseECHConfig(echKey.Config)
+-		if err != nil || skip {
++		if err != nil {
+ 			c.sendAlert(alertInternalError)
+ 			return nil, nil, fmt.Errorf("tls: invalid EncryptedClientHelloKey Config: %s", err)
+ 		}
+diff --git a/handshake_client.go b/handshake_client.go
+index f15481e..749c011 100644
+--- a/handshake_client.go
++++ b/handshake_client.go
+@@ -471,16 +471,19 @@ func (c *Conn) loadSession(hello *clientHelloMsg) (
+ 				// application from a faulty ClientSessionCache implementation.
+ 				return nil, nil, nil, nil
+ 			}
+-			opts := x509.VerifyOptions{
+-				CurrentTime: c.config.time(),
+-				Roots:       c.config.RootCAs,
+-				KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+-			}
+-			if !anyValidVerifiedChain(session.verifiedChains, opts) {
+-				// No valid chains, delete the entry.
+-				c.config.ClientSessionCache.Put(cacheKey, nil)
+-				return nil, nil, nil, nil
+-			}
++		}
++		opts := x509.VerifyOptions{
++			CurrentTime: c.config.time(),
++			Roots:       c.config.RootCAs,
++			KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
++		}
++		if c.config.InsecureSkipTimeVerify && len(session.peerCertificates) > 0 {
++			opts.CurrentTime = session.peerCertificates[0].NotAfter
++		}
++		if !anyValidVerifiedChain(session.verifiedChains, opts) {
++			// No valid chains, delete the entry.
++			c.config.ClientSessionCache.Put(cacheKey, nil)
++			return nil, nil, nil, nil
+ 		}
+ 		// [UTLS SECTION END]
+ 	}
+diff --git a/handshake_client_tls13.go b/handshake_client_tls13.go
+index e734229..283e9b7 100644
+--- a/handshake_client_tls13.go
++++ b/handshake_client_tls13.go
+@@ -611,7 +611,7 @@ func (hs *clientHandshakeStateTLS13) establishHandshakeKeys() error {
+ 	clientSecret := handshakeSecret.ClientHandshakeTrafficSecret(hs.transcript)
+ 	c.setWriteTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, clientSecret)
+ 	serverSecret := handshakeSecret.ServerHandshakeTrafficSecret(hs.transcript)
+-	if err := c.setReadTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, serverSecret); err != nil {
++	if err := c.setReadTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, serverSecret, false); err != nil {
+ 		return err
+ 	}
+ 
+@@ -872,7 +872,7 @@ func (hs *clientHandshakeStateTLS13) readServerFinished() error {
+ 
+ 	hs.trafficSecret = hs.masterSecret.ClientApplicationTrafficSecret(hs.transcript)
+ 	serverSecret := hs.masterSecret.ServerApplicationTrafficSecret(hs.transcript)
+-	if err := c.setReadTrafficSecret(hs.suite, QUICEncryptionLevelApplication, serverSecret); err != nil {
++	if err := c.setReadTrafficSecret(hs.suite, QUICEncryptionLevelApplication, serverSecret, false); err != nil {
+ 		return err
+ 	}
+ 
+diff --git a/handshake_messages.go b/handshake_messages.go
+index 5a1020f..19ecdcd 100644
+--- a/handshake_messages.go
++++ b/handshake_messages.go
+@@ -5,6 +5,7 @@
+ package tls
+ 
+ import (
++	"bytes"
+ 	"errors"
+ 	"fmt"
+ 	"golang.org/x/exp/slices"
+@@ -341,7 +342,8 @@ func (m *clientHelloMsg) marshalMsgReorderOuterExts(echInner bool, outerExts []u
+ 			})
+ 		})
+ 	}
+-	if len(m.pskIdentities) > 0 { // pre_shared_key must be the last extension
++	// pre_shared_key must be the last extension
++	if len(m.pskIdentities) > 0 && (echInner || len(m.encryptedClientHello) == 0 || bytes.Equal(m.encryptedClientHello, []byte{byte(innerECHExt)})) {
+ 		// RFC 8446, Section 4.2.11
+ 		exts.AddUint16(extensionPreSharedKey)
+ 		exts.AddUint16LengthPrefixed(func(exts *cryptobyte.Builder) {
+diff --git a/handshake_messages_test.go b/handshake_messages_test.go
+--- a/handshake_messages_test.go
++++ b/handshake_messages_test.go
+@@ -234,9 +234,16 @@ func (*clientHelloMsg) Generate(rand *rand.Rand, size int) reflect.Value {
+ 	if rand.Intn(10) > 5 {
+ 		m.earlyData = true
+ 	}
+-	if rand.Intn(10) > 5 {
++	switch rand.Intn(5) {
++	case 1:
++		m.encryptedClientHello = []byte{byte(innerECHExt)}
++	case 2:
+ 		m.encryptedClientHello = randomBytes(rand.Intn(50)+1, rand)
++		m.encryptedClientHello[0] = byte(outerECHExt)
++		// Outer ECH drops the PSK extension during marshaling.
++		m.pskIdentities = nil
++		m.pskBinders = nil
+ 	}
+ 
+ 	return reflect.ValueOf(m)
+ }
+diff --git a/handshake_server_tls13.go b/handshake_server_tls13.go
+index 4cddc9e..f882d05 100644
+--- a/handshake_server_tls13.go
++++ b/handshake_server_tls13.go
+@@ -787,7 +787,7 @@ func (hs *serverHandshakeStateTLS13) sendServerParameters() error {
+ 	serverSecret := hs.handshakeSecret.ServerHandshakeTrafficSecret(hs.transcript)
+ 	c.setWriteTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, serverSecret)
+ 	clientSecret := hs.handshakeSecret.ClientHandshakeTrafficSecret(hs.transcript)
+-	if err := c.setReadTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, clientSecret); err != nil {
++	if err := c.setReadTrafficSecret(hs.suite, QUICEncryptionLevelHandshake, clientSecret, false); err != nil {
+ 		return err
+ 	}
+ 
+@@ -1171,7 +1171,7 @@ func (hs *serverHandshakeStateTLS13) readClientFinished() error {
+ 		return errors.New("tls: invalid client finished hash")
+ 	}
+ 
+-	if err := c.setReadTrafficSecret(hs.suite, QUICEncryptionLevelApplication, hs.trafficSecret); err != nil {
++	if err := c.setReadTrafficSecret(hs.suite, QUICEncryptionLevelApplication, hs.trafficSecret, false); err != nil {
+ 		return err
+ 	}
+ 
+diff --git a/tls.go b/tls.go
+index 88a0ba5..d75ebf8 100644
+--- a/tls.go
++++ b/tls.go
+@@ -318,13 +318,7 @@ func X509KeyPair(certPEMBlock, keyPEMBlock []byte) (Certificate, error) {
+ 		return fail(err)
+ 	}
+ 
+-	// [uTLS section begins]
+-	// if x509keypairleaf.Value() != "0" {
+-	// 	cert.Leaf = x509Cert
+-	// } else {
+-	// 	x509keypairleaf.IncNonDefault()
+-	// }
+-	// [uTLS section ends]
++	cert.Leaf = x509Cert
+ 
+ 	cert.PrivateKey, err = parsePrivateKey(keyDERBlock.Bytes)
+ 	if err != nil {
+diff --git a/u_conn.go b/u_conn.go
+index 3a3b342..6a5add6 100644
+--- a/u_conn.go
++++ b/u_conn.go
+@@ -523,6 +523,7 @@ func (uconn *UConn) computeAndUpdateOuterECHExtension(inner *clientHelloMsg, ech
+ 		return fmt.Errorf("extension satisfying EncryptedClientHelloExtension not present")
+ 	}
+ 	oldExt := uconn.Extensions[echExtIdx]
++	defer func() { uconn.Extensions[echExtIdx] = oldExt }()
+ 
+ 	uconn.Extensions[echExtIdx] = &GenericExtension{
+ 		Id:   extensionEncryptedClientHello,
+@@ -552,13 +553,19 @@ func (uconn *UConn) computeAndUpdateOuterECHExtension(inner *clientHelloMsg, ech
+ 		return err
+ 	}
+ 
+-	uconn.Extensions[echExtIdx] = oldExt
+ 	return nil
+ 
+ }
+ 
+ func (uconn *UConn) MarshalClientHello() error {
+ 	if len(uconn.config.EncryptedClientHelloConfigList) > 0 {
++		// Real PSKs must only appear in ClientHelloInner; custom PSK controllers
++		// patch binders on the outer hello and GREASE ECH does not enter here.
++		for _, ext := range uconn.Extensions {
++			if psk, ok := ext.(PreSharedKeyExtension); ok && psk.Len() > 0 {
++				return errors.New("tls: PSK resumption with a custom ECH ClientHello is not supported")
++			}
++		}
+ 		inner, _, ech, err := uconn.makeClientHello()
+ 		if err != nil {
+ 			return err
+@@ -572,7 +579,9 @@ func (uconn *UConn) MarshalClientHello() error {
+ 
+ 		ech.innerHello = inner
+ 
+-		uconn.computeAndUpdateOuterECHExtension(inner, ech, true)
++		if err := uconn.computeAndUpdateOuterECHExtension(inner, ech, true); err != nil {
++			return err
++		}
+ 
+ 		uconn.echCtx = ech
+ 		return nil
+diff --git a/u_fixes_test.go b/u_fixes_test.go
+new file mode 100644
+index 0000000..e8553f5
+--- /dev/null
++++ b/u_fixes_test.go
+@@ -0,0 +1,681 @@
++package tls
++
++import (
++	"bytes"
++	"compress/zlib"
++	"crypto/ecdh"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"errors"
++	"fmt"
++	"io"
++	"math/big"
++	"net"
++	"reflect"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/andybalholm/brotli"
++	"github.com/klauspost/compress/zstd"
++	"golang.org/x/crypto/cryptobyte"
++)
++
++type memAddr struct{}
++
++func (memAddr) Network() string { return "mem" }
++func (memAddr) String() string  { return "mem:0" }
++
++type memHalf struct {
++	mu     sync.Mutex
++	cond   *sync.Cond
++	buf    bytes.Buffer
++	closed bool
++}
++
++type memConn struct {
++	rx *memHalf
++	tx *memHalf
++}
++
++func newMemPipe() (net.Conn, net.Conn) {
++	a := &memHalf{}
++	b := &memHalf{}
++	a.cond = sync.NewCond(&a.mu)
++	b.cond = sync.NewCond(&b.mu)
++	return &memConn{rx: a, tx: b}, &memConn{rx: b, tx: a}
++}
++
++func (c *memConn) Read(p []byte) (int, error) {
++	c.rx.mu.Lock()
++	defer c.rx.mu.Unlock()
++	for c.rx.buf.Len() == 0 {
++		if c.rx.closed {
++			return 0, io.EOF
++		}
++		c.rx.cond.Wait()
++	}
++	return c.rx.buf.Read(p)
++}
++
++func (c *memConn) Write(p []byte) (int, error) {
++	c.tx.mu.Lock()
++	defer c.tx.mu.Unlock()
++	if c.tx.closed {
++		return 0, io.ErrClosedPipe
++	}
++	n, _ := c.tx.buf.Write(p)
++	c.tx.cond.Broadcast()
++	return n, nil
++}
++
++func (c *memConn) Close() error {
++	c.rx.mu.Lock()
++	c.rx.closed = true
++	c.rx.cond.Broadcast()
++	c.rx.mu.Unlock()
++	c.tx.mu.Lock()
++	c.tx.closed = true
++	c.tx.cond.Broadcast()
++	c.tx.mu.Unlock()
++	return nil
++}
++
++func (c *memConn) LocalAddr() net.Addr              { return memAddr{} }
++func (c *memConn) RemoteAddr() net.Addr             { return memAddr{} }
++func (c *memConn) SetDeadline(time.Time) error      { return nil }
++func (c *memConn) SetReadDeadline(time.Time) error  { return nil }
++func (c *memConn) SetWriteDeadline(time.Time) error { return nil }
++
++type errExtension struct{}
++
++func (e *errExtension) writeToUConn(_ *UConn) error { return nil }
++func (e *errExtension) Len() int                    { return 4 }
++func (e *errExtension) Read(_ []byte) (int, error)  { return 0, errors.New("boom") }
++
++func TestECHPaddingAndErrorHandling(t *testing.T) {
++	shortHello := &clientHelloMsg{
++		vers:               VersionTLS12,
++		random:             make([]byte, 32),
++		cipherSuites:       []uint16{TLS_AES_128_GCM_SHA256},
++		compressionMethods: []uint8{0},
++		serverName:         "a.example",
++		supportedCurves:    []CurveID{X25519},
++		supportedPoints:    []uint8{0},
++		supportedVersions:  []uint16{VersionTLS13},
++	}
++	longHello := *shortHello
++	longHello.serverName = "bbbbbbbbbbbbbbb.example"
++
++	encShort, err := encodeInnerClientHelloReorderOuterExts(shortHello, 32, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	encLong, err := encodeInnerClientHelloReorderOuterExts(&longHello, 32, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(encShort)%32 != 0 || len(encShort) != len(encLong) {
++		t.Fatalf("ECH inner padding mismatch: short=%d long=%d", len(encShort), len(encLong))
++	}
++
++	k, err := ecdh.X25519().GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	// Config with export-only AEAD 0xFFFF followed by AES-128-GCM (0x0001).
++	var b cryptobyte.Builder
++	b.AddUint16(extensionEncryptedClientHello)
++	b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
++		b.AddUint8(7)
++		b.AddUint16(0x0020) // DHKEM(X25519, HKDF-SHA256)
++		b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) { b.AddBytes(k.PublicKey().Bytes()) })
++		b.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) {
++			b.AddUint16(0x0001)
++			b.AddUint16(0xFFFF)
++			b.AddUint16(0x0001)
++			b.AddUint16(0x0001)
++		})
++		b.AddUint8(16)
++		b.AddUint8LengthPrefixed(func(b *cryptobyte.Builder) { b.AddBytes([]byte("public.example")) })
++		b.AddUint16(0)
++	})
++	cfgBytes := b.BytesOrPanic()
++	var listB cryptobyte.Builder
++	listB.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) { b.AddBytes(cfgBytes) })
++	configs, err := parseECHConfigList(listB.BytesOrPanic())
++	if err != nil {
++		t.Fatal(err)
++	}
++	picked, _, _, aead := pickECHConfig(configs)
++	if picked == nil || aead == nil || aead.ID() != 0x0001 {
++		t.Fatalf("pickECHConfig did not skip export-only AEAD 0xFFFF")
++	}
++
++	// processECHClientHello should skip unsupported version configs before valid ones.
++	var unsupportedB cryptobyte.Builder
++	unsupportedB.AddUint16(0x1234)
++	unsupportedB.AddUint16LengthPrefixed(func(b *cryptobyte.Builder) { b.AddBytes([]byte("ignored")) })
++	unsupportedCfg := unsupportedB.BytesOrPanic()
++	outerMsg := &clientHelloMsg{
++		encryptedClientHello: []byte{byte(outerECHExt), 0x00, 0x01, 0x00, 0x01, 7, 0x00, 0x00, 0x00, 0x00},
++	}
++	srvConn := &Conn{config: &Config{}}
++	_, _, err = srvConn.processECHClientHello(outerMsg, []EncryptedClientHelloKey{
++		{Config: unsupportedCfg},
++		{Config: cfgBytes, PrivateKey: k.Bytes()},
++	})
++	if err != nil {
++		t.Fatalf("processECHClientHello failed on skipped config: %v", err)
++	}
++
++	// Custom ECH + real PSK must fail, and missing ECH extension must propagate error.
++	c1, c2 := net.Pipe()
++	defer c1.Close()
++	defer c2.Close()
++	uc := UClient(c1, &Config{
++		ServerName:                     "secret.example",
++		EncryptedClientHelloConfigList: listB.BytesOrPanic(),
++	}, HelloCustom)
++	uc.HandshakeState.Hello = (&clientHelloMsg{}).getPublicPtr()
++	uc.Extensions = []TLSExtension{
++		&SNIExtension{ServerName: "secret.example"},
++		&UtlsPreSharedKeyExtension{
++			PreSharedKeyCommon: PreSharedKeyCommon{
++				Session:    &SessionState{},
++				Identities: []PskIdentity{{Label: []byte("id")}},
++				Binders:    [][]byte{{1, 2, 3, 4}},
++			},
++		},
++		&GREASEEncryptedClientHelloExtension{},
++	}
++	if err := uc.MarshalClientHello(); err == nil || !strings.Contains(err.Error(), "PSK resumption") {
++		t.Fatalf("expected PSK+ECH error, got %v", err)
++	}
++
++	// When MarshalClientHelloNoECH fails inside computeAndUpdateOuterECHExtension,
++	// oldExt must be restored via defer and error propagated by MarshalClientHello.
++	uc2 := UClient(c1, &Config{
++		ServerName:                     "secret.example",
++		EncryptedClientHelloConfigList: listB.BytesOrPanic(),
++	}, HelloCustom)
++	if err := uc2.ApplyPreset(&ClientHelloSpec{
++		TLSVersMin: VersionTLS13,
++		TLSVersMax: VersionTLS13,
++		Extensions: []TLSExtension{&SNIExtension{}, &SupportedCurvesExtension{Curves: []CurveID{X25519}}, &KeyShareExtension{KeyShares: []KeyShare{{Group: X25519}}}, &SupportedVersionsExtension{Versions: []uint16{VersionTLS13}}},
++	}); err != nil {
++		t.Fatal(err)
++	}
++	if err := uc2.MarshalClientHello(); err == nil {
++		t.Fatal("expected MarshalClientHello error when EncryptedClientHelloExtension is missing")
++	}
++
++	origECH := &GREASEEncryptedClientHelloExtension{}
++	uc3 := UClient(c1, &Config{
++		ServerName:                     "secret.example",
++		EncryptedClientHelloConfigList: listB.BytesOrPanic(),
++	}, HelloCustom)
++	uc3.HandshakeState.Hello = (&clientHelloMsg{
++		vers:               VersionTLS12,
++		random:             make([]byte, 32),
++		cipherSuites:       []uint16{TLS_AES_128_GCM_SHA256},
++		compressionMethods: []uint8{0},
++	}).getPublicPtr()
++	uc3.Extensions = []TLSExtension{origECH, &errExtension{}}
++	inner, _, ctx, err := uc3.makeClientHello()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := uc3.computeAndUpdateOuterECHExtension(inner, ctx, true); err == nil {
++		t.Fatal("expected error from failing extension")
++	}
++	if uc3.Extensions[0] != origECH {
++		t.Fatal("computeAndUpdateOuterECHExtension did not restore origECH on error")
++	}
++
++	// Non-inner ClientHello with outer encryptedClientHello must omit pre_shared_key.
++	outerPSK := &clientHelloMsg{
++		vers:                 VersionTLS12,
++		random:               make([]byte, 32),
++		cipherSuites:         []uint16{TLS_AES_128_GCM_SHA256},
++		compressionMethods:   []uint8{0},
++		encryptedClientHello: []byte{byte(outerECHExt), 0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00},
++		pskIdentities:        []pskIdentity{{label: []byte("ticket"), obfuscatedTicketAge: 1}},
++		pskBinders:           [][]byte{make([]byte, 32)},
++	}
++	wireOuter, err := outerPSK.marshalMsgReorderOuterExts(false, nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var parsedOuter clientHelloMsg
++	if !parsedOuter.unmarshal(wireOuter) {
++		t.Fatal("failed to unmarshal outer ClientHello")
++	}
++	if len(parsedOuter.pskIdentities) != 0 {
++		t.Fatalf("outer ClientHello unexpectedly retained pskIdentities: %d", len(parsedOuter.pskIdentities))
++	}
++}
++
++func TestLoadSessionVerification(t *testing.T) {
++	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	mkCert := func(notBefore, notAfter time.Time, dns string) ([]byte, *x509.Certificate) {
++		tmpl := &x509.Certificate{
++			SerialNumber:          big.NewInt(1),
++			Subject:               pkix.Name{CommonName: dns},
++			NotBefore:             notBefore,
++			NotAfter:              notAfter,
++			KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
++			BasicConstraintsValid: true,
++			IsCA:                  true,
++			DNSNames:              []string{dns},
++		}
++		der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
++		if err != nil {
++			t.Fatal(err)
++		}
++		parsed, err := x509.ParseCertificate(der)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return der, parsed
++	}
++
++	now := time.Now()
++	validDER, validCert := mkCert(now.Add(-time.Hour), now.Add(time.Hour), "example.com")
++	pool1 := x509.NewCertPool()
++	pool1.AddCert(validCert)
++
++	cache := NewLRUClientSessionCache(4)
++	srvCfg := &Config{
++		MinVersion: VersionTLS13,
++		Certificates: []Certificate{{
++			Certificate: [][]byte{validDER},
++			PrivateKey:  priv,
++		}},
++	}
++	runPair := func(cliCfg *Config) (bool, error) {
++		cConn, sConn := newMemPipe()
++		defer cConn.Close()
++		defer sConn.Close()
++		srvErr := make(chan error, 1)
++		go func() {
++			s := Server(sConn, srvCfg)
++			defer s.Close()
++			if err := s.Handshake(); err != nil {
++				srvErr <- err
++				return
++			}
++			_, err := s.Write([]byte("ok"))
++			srvErr <- err
++		}()
++		c := Client(cConn, cliCfg)
++		defer c.Close()
++		if err := c.Handshake(); err != nil {
++			return false, err
++		}
++		buf := make([]byte, 2)
++		if _, err := io.ReadFull(c, buf); err != nil {
++			return false, err
++		}
++		if err := <-srvErr; err != nil {
++			return false, err
++		}
++		return c.ConnectionState().DidResume, nil
++	}
++
++	// Case 1: Empty dnsName (InsecureServerNameToVerify="*") must STILL check anyValidVerifiedChain when RootCAs changes.
++	cli1 := &Config{
++		MinVersion:                 VersionTLS13,
++		ServerName:                 "127.0.0.1",
++		InsecureServerNameToVerify: "*",
++		RootCAs:                    pool1,
++		ClientSessionCache:         cache,
++	}
++	resumed, err := runPair(cli1)
++	if err != nil || resumed {
++		t.Fatalf("first handshake: resumed=%v err=%v", resumed, err)
++	}
++	wrongDER, wrongCert := mkCert(now.Add(-time.Hour), now.Add(time.Hour), "other.example")
++	_ = wrongDER
++	wrongPool := x509.NewCertPool()
++	wrongPool.AddCert(wrongCert)
++	cli1WrongRoot := cli1.Clone()
++	cli1WrongRoot.RootCAs = wrongPool
++	if _, err := runPair(cli1WrongRoot); err == nil {
++		t.Fatal("expected connection with wrong RootCAs to reject cached session and fail handshake")
++	}
++
++	// Case 2: InsecureSkipTimeVerify=true must allow session resumption on an expired cert.
++	expDER, expCert := mkCert(now.Add(-48*time.Hour), now.Add(-24*time.Hour), "expired.example")
++	expPool := x509.NewCertPool()
++	expPool.AddCert(expCert)
++	srvCfg.Certificates = []Certificate{{Certificate: [][]byte{expDER}, PrivateKey: priv}}
++	srvCfg.Time = func() time.Time { return now }
++	expCache := NewLRUClientSessionCache(4)
++	cliExp := &Config{
++		MinVersion:             VersionTLS13,
++		ServerName:             "expired.example",
++		RootCAs:                expPool,
++		InsecureSkipTimeVerify: true,
++		ClientSessionCache:     expCache,
++	}
++	resumed, err = runPair(cliExp)
++	if err != nil || resumed {
++		t.Fatalf("expired first handshake: resumed=%v err=%v", resumed, err)
++	}
++	resumed, err = runPair(cliExp)
++	if err != nil || !resumed {
++		t.Fatalf("expired resumption with InsecureSkipTimeVerify=true: resumed=%v err=%v", resumed, err)
++	}
++}
++
++func TestDecompressCertValidation(t *testing.T) {
++	msg := &certificateMsgTLS13{
++		certificate: Certificate{
++			Certificate: [][]byte{{1, 2, 3, 4, 5, 6, 7, 8}},
++		},
++	}
++	raw, err := msg.marshal()
++	if err != nil {
++		t.Fatal(err)
++	}
++	payload := raw[4:]
++
++	compressWith := func(alg CertCompressionAlgo, data []byte) []byte {
++		var buf bytes.Buffer
++		switch alg {
++		case CertCompressionBrotli:
++			w := brotli.NewWriter(&buf)
++			_, _ = w.Write(data)
++			_ = w.Close()
++		case CertCompressionZlib:
++			w := zlib.NewWriter(&buf)
++			_, _ = w.Write(data)
++			_ = w.Close()
++		case CertCompressionZstd:
++			w, _ := zstd.NewWriter(&buf)
++			_, _ = w.Write(data)
++			_ = w.Close()
++		}
++		return buf.Bytes()
++	}
++
++	for _, alg := range []CertCompressionAlgo{CertCompressionBrotli, CertCompressionZlib, CertCompressionZstd} {
++		t.Run(fmt.Sprintf("alg-%d", alg), func(t *testing.T) {
++			c1, c2 := net.Pipe()
++			defer c1.Close()
++			defer c2.Close()
++			go func() { _, _ = io.Copy(io.Discard, c2) }()
++			uc := UClient(c1, &Config{}, HelloChrome_Auto)
++			uc.certCompressionAlgs = []CertCompressionAlgo{alg}
++			hs := &clientHandshakeStateTLS13{c: uc.Conn, uconn: uc}
++
++			good := compressWith(alg, payload)
++			gotMsg, err := hs.decompressCert(utlsCompressedCertificateMsg{
++				algorithm:                    uint16(alg),
++				uncompressedLength:           uint32(len(payload)),
++				compressedCertificateMessage: good,
++			})
++			if err != nil {
++				t.Fatalf("valid decompressCert failed: %v", err)
++			}
++			if !reflect.DeepEqual(gotMsg.certificate.Certificate, msg.certificate.Certificate) {
++				t.Fatal("decompressed certificate mismatch")
++			}
++
++			// Declared shorter length than decompressed output must fail.
++			if _, err := hs.decompressCert(utlsCompressedCertificateMsg{
++				algorithm:                    uint16(alg),
++				uncompressedLength:           uint32(len(payload) - 1),
++				compressedCertificateMessage: good,
++			}); err == nil {
++				t.Fatal("expected error when decompressed stream exceeds uncompressedLength")
++			}
++
++			// Trailing bytes after valid compressed stream must fail.
++			withTrailing := append(append([]byte(nil), good...), 0xaa, 0xbb)
++			if _, err := hs.decompressCert(utlsCompressedCertificateMsg{
++				algorithm:                    uint16(alg),
++				uncompressedLength:           uint32(len(payload)),
++				compressedCertificateMessage: withTrailing,
++			}); err == nil {
++				t.Fatal("expected error for trailing data after compressed certificate stream")
++			}
++		})
++	}
++}
++
++func TestHandleKeyUpdateAndRetryCount(t *testing.T) {
++	c1, c2 := newMemPipe()
++	defer c1.Close()
++	defer c2.Close()
++	go func() { _, _ = io.Copy(io.Discard, c2) }()
++
++	suite := cipherSuiteTLS13ByID(TLS_AES_128_GCM_SHA256)
++	secret := make([]byte, 32)
++	c := &Conn{
++		conn:        c1,
++		config:      defaultConfig(),
++		vers:        VersionTLS13,
++		cipherSuite: TLS_AES_128_GCM_SHA256,
++	}
++	c.in.setTrafficSecret(suite, QUICEncryptionLevelApplication, secret)
++	c.out.setTrafficSecret(suite, QUICEncryptionLevelApplication, secret)
++	c.hand.Write([]byte{0x01})
++
++	done := make(chan error, 1)
++	go func() {
++		done <- c.handleKeyUpdate(&keyUpdateMsg{updateRequested: true})
++	}()
++	select {
++	case err := <-done:
++		if err == nil || !strings.Contains(err.Error(), "handshake buffer not empty") {
++			t.Fatalf("expected handshake buffer error without deadlock, got %v", err)
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("handleKeyUpdate deadlocked waiting for c.out lock")
++	}
++
++	// Post-handshake non-application ignored warning alerts must increment retryCount to failure.
++	s1, s2 := newMemPipe()
++	defer s1.Close()
++	defer s2.Close()
++	rc := &Conn{
++		conn:        s1,
++		config:      defaultConfig(),
++		vers:        VersionTLS12,
++		cipherSuite: TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
++	}
++	rc.isHandshakeComplete.Store(true)
++	go func() {
++		// Send maxUselessRecords+1 warning alerts (warning no_renegotiation = 1, 100)
++		rec := []byte{byte(recordTypeAlert), 0x03, 0x03, 0x00, 0x02, alertLevelWarning, byte(alertNoRenegotiation)}
++		for i := 0; i <= maxUselessRecords+1; i++ {
++			if _, err := s2.Write(rec); err != nil {
++				return
++			}
++		}
++	}()
++	if err := rc.readRecord(); err == nil || !strings.Contains(err.Error(), "too many ignored records") {
++		t.Fatalf("expected too many ignored records error, got %v", err)
++	}
++
++	// Post-handshake handshake records must not reset retryCount.
++	p1, p2 := newMemPipe()
++	defer p1.Close()
++	defer p2.Close()
++	hc := &Conn{
++		conn:        p1,
++		config:      defaultConfig(),
++		vers:        VersionTLS13,
++		cipherSuite: TLS_AES_128_GCM_SHA256,
++		retryCount:  5,
++	}
++	hc.isHandshakeComplete.Store(true)
++	go func() {
++		_, _ = p2.Write([]byte{byte(recordTypeHandshake), 0x03, 0x03, 0x00, 0x04, typeNewSessionTicket, 0x00, 0x00, 0x00})
++	}()
++	if err := hc.readRecord(); err != nil {
++		t.Fatalf("post-handshake readRecord failed: %v", err)
++	}
++	if hc.retryCount != 5 {
++		t.Fatalf("post-handshake record reset retryCount to %d, want 5", hc.retryCount)
++	}
++}
++
++func TestX509KeyPairSetsLeaf(t *testing.T) {
++	cert, err := X509KeyPair([]byte(rsaCertPEM), []byte(rsaKeyPEM))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if cert.Leaf == nil {
++		t.Fatal("expected X509KeyPair to populate cert.Leaf")
++	}
++	if !bytes.Equal(cert.Leaf.Raw, cert.Certificate[0]) {
++		t.Fatal("cert.Leaf.Raw mismatch")
++	}
++}
++
++type chunkedEOFRdr struct {
++	data  []byte
++	chunk int
++	eof   bool
++}
++
++func (r *chunkedEOFRdr) Read(p []byte) (int, error) {
++	if len(r.data) == 0 {
++		return 0, io.EOF
++	}
++	n := len(r.data)
++	if r.chunk > 0 && n > r.chunk {
++		n = r.chunk
++	}
++	if n > len(p) {
++		n = len(p)
++	}
++	copy(p, r.data[:n])
++	r.data = r.data[n:]
++	if len(r.data) == 0 && r.eof {
++		return n, io.EOF
++	}
++	return n, nil
++}
++
++func TestReadAtLeast(t *testing.T) {
++	// Chunked reads returning io.EOF right as needs reaches 0 must return nil.
++	var c Conn
++	if err := c.readFromUntil(&chunkedEOFRdr{data: []byte("0123456789"), chunk: 3, eof: true}, 10); err != nil {
++		t.Fatalf("exact EOF readFromUntil failed: %v", err)
++	}
++	if c.rawInput.String() != "0123456789" {
++		t.Fatalf("rawInput = %q, want 0123456789", c.rawInput.String())
++	}
++
++	// Extra bytes beyond n must also be buffered without error.
++	var cExtra Conn
++	if err := cExtra.readFromUntil(&chunkedEOFRdr{data: []byte("0123456789abcdef"), chunk: 4, eof: false}, 5); err != nil {
++		t.Fatalf("readFromUntil with extra data failed: %v", err)
++	}
++	if cExtra.rawInput.Len() < 5 {
++		t.Fatalf("rawInput.Len() = %d, want >= 5", cExtra.rawInput.Len())
++	}
++
++	// Early EOF before needs is satisfied must return io.ErrUnexpectedEOF.
++	var cShort Conn
++	if err := cShort.readFromUntil(&chunkedEOFRdr{data: []byte("0123"), chunk: 2, eof: true}, 10); err != io.ErrUnexpectedEOF {
++		t.Fatalf("early EOF err = %v, want io.ErrUnexpectedEOF", err)
++	}
++}
++
++type benchLegacyAtLeastReader struct {
++	R io.Reader
++	N int64
++}
++
++func (r *benchLegacyAtLeastReader) Read(p []byte) (int, error) {
++	if r.N <= 0 {
++		return 0, io.EOF
++	}
++	n, err := r.R.Read(p)
++	r.N -= int64(n)
++	if r.N > 0 && err == io.EOF {
++		return n, io.ErrUnexpectedEOF
++	}
++	if r.N <= 0 && err == nil {
++		return n, io.EOF
++	}
++	return n, err
++}
++
++type benchResetReader struct {
++	payload []byte
++	chunk   int
++	off     int
++}
++
++func (r *benchResetReader) Read(p []byte) (int, error) {
++	if r.off >= len(r.payload) {
++		r.off = 0
++	}
++	n := len(r.payload) - r.off
++	if r.chunk > 0 && n > r.chunk {
++		n = r.chunk
++	}
++	if n > len(p) {
++		n = len(p)
++	}
++	copy(p, r.payload[r.off:r.off+n])
++	r.off += n
++	return n, nil
++}
++
++func BenchmarkReadFromUntil(b *testing.B) {
++	payload := make([]byte, 16384)
++	cases := []struct {
++		name  string
++		needs int
++		chunk int
++	}{
++		{name: "Header5B", needs: 5, chunk: 5},
++		{name: "Record1024B_Chunk256B", needs: 1024, chunk: 256},
++		{name: "Record4096B_Chunk512B", needs: 4096, chunk: 512},
++	}
++	for _, tc := range cases {
++		b.Run(tc.name+"/OldAtLeastReader", func(b *testing.B) {
++			var buf bytes.Buffer
++			buf.Grow(tc.needs + bytes.MinRead)
++			r := &benchResetReader{payload: payload, chunk: tc.chunk}
++			b.ReportAllocs()
++			b.ResetTimer()
++			for i := 0; i < b.N; i++ {
++				buf.Reset()
++				r.off = 0
++				buf.Grow(tc.needs + bytes.MinRead)
++				if _, err := buf.ReadFrom(&benchLegacyAtLeastReader{r, int64(tc.needs)}); err != nil {
++					b.Fatal(err)
++				}
++			}
++		})
++		b.Run(tc.name+"/NewAvailableBuffer", func(b *testing.B) {
++			var c Conn
++			c.rawInput.Grow(tc.needs + bytes.MinRead)
++			r := &benchResetReader{payload: payload, chunk: tc.chunk}
++			b.ReportAllocs()
++			b.ResetTimer()
++			for i := 0; i < b.N; i++ {
++				c.rawInput.Reset()
++				r.off = 0
++				if err := c.readFromUntil(r, tc.needs); err != nil {
++					b.Fatal(err)
++				}
++			}
++		})
++	}
++}
+diff --git a/u_handshake_client.go b/u_handshake_client.go
+index b6935b3..e27c40e 100644
+--- a/u_handshake_client.go
++++ b/u_handshake_client.go
+@@ -101,8 +101,8 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
+ 	rawMsg[2] = uint8(m.uncompressedLength >> 8)
+ 	rawMsg[3] = uint8(m.uncompressedLength)
+ 
+-	n, err := decompressed.Read(rawMsg[4:])
+-	if err != nil && !errors.Is(err, io.EOF) {
++	n, err := io.ReadFull(decompressed, rawMsg[4:])
++	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF) {
+ 		c.sendAlert(alertBadCertificate)
+ 		return nil, err
+ 	}
+@@ -113,6 +113,22 @@ func (hs *clientHandshakeStateTLS13) decompressCert(m utlsCompressedCertificateM
+ 		c.sendAlert(alertBadCertificate)
+ 		return nil, fmt.Errorf("decompressed len (%d) does not match specified len (%d)", n, m.uncompressedLength)
+ 	}
++	// Drain through EOF to catch excess decompressed output, trailing stream
++	// errors, and trailing unparsed bytes after the compressed stream.
++	var extra [1]byte
++	n, err = io.ReadFull(decompressed, extra[:])
++	if n != 0 {
++		c.sendAlert(alertBadCertificate)
++		return nil, fmt.Errorf("decompressed len exceeds specified len (%d)", m.uncompressedLength)
++	}
++	if !errors.Is(err, io.EOF) {
++		c.sendAlert(alertBadCertificate)
++		return nil, err
++	}
++	if compressed.Len() != 0 {
++		c.sendAlert(alertBadCertificate)
++		return nil, errors.New("trailing data after compressed certificate stream")
++	}
+ 	certMsg := new(certificateMsgTLS13)
+ 	if !certMsg.unmarshal(rawMsg) {
+ 		return nil, c.sendAlert(alertUnexpectedMessage)
+diff --git a/u_readfrom_go120.go b/u_readfrom_go120.go
+new file mode 100644
+index 0000000..3d33114
+--- /dev/null
++++ b/u_readfrom_go120.go
+@@ -0,0 +1,47 @@
++// Copyright 2010 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build !go1.21
++
++package tls
++
++import (
++	"bytes"
++	"io"
++)
++
++// atLeastReader reads from R, stopping with EOF once at least N bytes have been
++// read. It is different from an io.LimitedReader in that it doesn't cut short
++// the last Read call, and in that it considers an early EOF an error.
++type atLeastReader struct {
++	R io.Reader
++	N int64
++}
++
++func (r *atLeastReader) Read(p []byte) (int, error) {
++	if r.N <= 0 {
++		return 0, io.EOF
++	}
++	n, err := r.R.Read(p)
++	r.N -= int64(n) // won't underflow unless len(p) >= n > 9223372036854775809
++	if r.N > 0 && err == io.EOF {
++		return n, io.ErrUnexpectedEOF
++	}
++	if r.N <= 0 && err == nil {
++		return n, io.EOF
++	}
++	return n, err
++}
++
++// readAtLeast reads from r into buf until needs more bytes have arrived.
++// bytes.Buffer.AvailableBuffer needs Go 1.21, so this keeps the pre-Go 1.27
++// atLeastReader form of (*Conn).readFromUntil.
++func readAtLeast(buf *bytes.Buffer, r io.Reader, needs int) error {
++	// There might be extra input waiting on the wire. Make a best effort
++	// attempt to fetch it so that it can be used in (*Conn).Read to
++	// "predict" closeNotify alerts.
++	buf.Grow(needs + bytes.MinRead)
++	_, err := buf.ReadFrom(&atLeastReader{r, int64(needs)})
++	return err
++}
+diff --git a/u_readfrom_go121.go b/u_readfrom_go121.go
+new file mode 100644
+index 0000000..4a0c39d
+--- /dev/null
++++ b/u_readfrom_go121.go
+@@ -0,0 +1,45 @@
++// Copyright 2010 The Go Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style
++// license that can be found in the LICENSE file.
++
++//go:build go1.21
++
++package tls
++
++import (
++	"bytes"
++	"io"
++)
++
++// readAtLeast reads from r into buf until needs more bytes have arrived.
++// It is the loop of upstream (*Conn).readFromUntil.
++func readAtLeast(buf *bytes.Buffer, r io.Reader, needs int) error {
++	// There might be extra input waiting on the wire. Make a best effort
++	// attempt to fetch it so that it can be used in (*Conn).Read to
++	// "predict" closeNotify alerts.
++	// TODO(dmo): we use bytes.MinRead here because we used the buffer
++	// ReadFrom mechanism to avoid allocations, but we've hoisted this
++	// loop for performance. We really should use our own heuristic here
++	// for how much to read ahead.
++	buf.Grow(needs + bytes.MinRead)
++	for {
++		b := buf.AvailableBuffer()[:buf.Available()]
++		n, err := r.Read(b)
++		// This write is just to update the internal state of the
++		// rawInput bytes.Buffer. It cannot fail.
++		buf.Write(b[:n])
++		needs -= n
++		if needs <= 0 {
++			if err == io.EOF {
++				err = nil
++			}
++			return err
++		}
++		if err == io.EOF {
++			return io.ErrUnexpectedEOF
++		}
++		if err != nil {
++			return err
++		}
++	}
++}

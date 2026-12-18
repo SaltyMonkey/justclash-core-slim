@@ -19,7 +19,8 @@ features.
 
 - **Reduced build footprint:** compiled without gVisor, removing optional mesh
   VPN and proxy protocols, HTTP `/debug` endpoints, controller core self-update,
-  and `BundleMRS.7z` extraction while skipping excluded nodes cleanly in proxy
+  `BundleMRS.7z` extraction, and (on Alpha) the embedded `mihomo yq` CLI
+  subcommand while skipping invalid or excluded nodes cleanly in proxy
   providers.
 - **Memory, allocation, and hot-path efficiency:** 32 KiB HTTP/2 send scratch
   buffer cap and timer cleanup on closed connections, buffer-reusing `MRS`
@@ -35,10 +36,10 @@ features.
   controller HTTP hardening, and `custom-certificates` config support.
 - **Providers, health checks, routing, and updaters:** deduplicated and capped
   health probes with failing-node checks before group refreshes, `url-test` /
-  `fallback` and extra-filter fixes, smarter provider backoff, sniffer
-  zero-byte EOF handling, custom GeoDAT / `GeoIP.dat` compatibility, HTTP `2xx`
+  `fallback` and extra-filter fixes, jittered provider refreshes and smarter
+  backoff, sniffer zero-byte EOF handling, custom GeoDAT / `GeoIP.dat` compatibility, HTTP `2xx`
   checks on UI and initial geodata downloads, and resilient GEO update loops.
-- **Added capabilities.** Lightweight `GET /connections/count` API, SOCKS5
+- **Added capabilities:** Lightweight `GET /connections/count` API, SOCKS5
   local DNS resolution (`resolve-destination`), `least-connections` and
   `time-rotation` load balancing, and `Last-Modified` / `If-Modified-Since`
   caching alongside `ETag`.
@@ -89,12 +90,16 @@ are excluded:
   `BundleMRS.7z` rule bundles is omitted. Rule providers configured with a
   bundle path receive an explicit error so fetching continues with ordinary local
   or remote rule-provider sources (including individual `.mrs` files).
+- **Embedded `yq` CLI subcommand (`mihomo yq`, Alpha):** excluded with the
+  `no_yq` build tag so `github.com/metacubex/yq` and its transitive dependencies
+  are omitted from slim builds; invoking `mihomo yq` prints an explicit disabled
+  error and exits non-zero.
 - **Per-rule miss tracking:** top-level rule evaluation no longer updates
   `missCount` or `missAt` on non-matching checks, eliminating per-miss
   `time.Now()` calls and atomic writes. Miss counters remain `0`, while hit
   counters (`HitCount`, `HitAt`) and enabling/disabling rules remain unchanged.
 
-### How excluded protocols behave in configuration
+### How excluded protocols and invalid nodes behave in configuration
 
 Option structs for excluded protocols are preserved so YAML/JSON parsing reports
 clear disabled-feature errors rather than confusing decode failures:
@@ -102,10 +107,11 @@ clear disabled-feature errors rather than confusing decode failures:
 - **Explicit proxies or listeners:** referencing an excluded protocol directly
   under `proxies` or `listeners` fails configuration loading with an explicit
   disabled error before creating any resources.
-- **Proxy providers (subscriptions):** nodes using excluded protocols are
-  skipped with a warning log while supported nodes continue loading. If an
-  update ends up with zero supported nodes, the update fails and retains the
-  previous node list; other provider parse errors remain fatal.
+- **Proxy providers (subscriptions):** nodes that fail to parse (including
+  excluded protocols) are skipped with a warning log while valid nodes continue
+  loading. If an update ends up with zero valid nodes, the update fails and
+  retains the previous node list; provider `override` and top-level schema
+  errors remain fatal.
 
 ## Added functionality
 
@@ -135,7 +141,7 @@ clear disabled-feature errors rather than confusing decode failures:
   and ties rotate. Repeating a node in an explicit `proxies` list increases its
   weight proportionally unless deduplicated by filters. Does not pin sessions to
   one exit, does not measure latency or throughput, and rejects `hash-key`.
-- **Time-based rotation (`strategy: time-rotation`).** New connections use
+- **Time-based rotation (`strategy: time-rotation`):** New connections use
   the same healthy member for a fixed 10-minute window. The first connection
   after the window expires selects the next healthy member in group order
   and starts a new window. The next connection also advances the selection
@@ -171,31 +177,39 @@ clear disabled-feature errors rather than confusing decode failures:
   through the shared deduplicated probe controller (global cap `20`) and only
   refreshes that group's remaining filtered members if the failing node stays
   dead.
-- **Provider retries.** An overdue provider refresh runs once at startup. Failed
+- **Provider refreshes and retries:** An overdue provider refresh runs once at
+  startup without delay. Scheduled proxy- and rule-provider refreshes (including
+  non-overdue startup waits) and tripled failure backoff delays add `0%`–`5%`
+  random jitter so updates do not fire early or align synchronously. Failed
   initial downloads and cache writes follow retry backoff. Automatic retries
   after HTTP `401`, `404`, `410`, or `429` wait half the configured provider
-  `interval`, rounded up to whole seconds. Other retry delays triple after each
-  successive failure, up to the provider interval.
-- **Provider download limits.** HTTP responses larger than the provider's
+  `interval`, rounded up to whole seconds without extra jitter, while other
+  retry delays triple after each successive failure up to the provider interval.
+- **Provider download limits:** HTTP responses larger than the provider's
   `size-limit` are rejected from `Content-Length` before reading the body or
   before parsing, preserving the previous cache.
-- **GeoDAT validation.** Valid custom GeoIP and GeoSite `.dat` files can omit the
+- **GeoDAT validation:** Valid custom GeoIP and GeoSite `.dat` files can omit the
   `CN` category. The updater decodes downloaded replacements before saving them.
-- **GeoIP MMDB lookup.** Searching for `Country.mmdb`, `geoip.db`, or
+- **GeoIP MMDB lookup:** Searching for `Country.mmdb`, `geoip.db`, or
   `geoip.metadb` preserves `GeoIP.dat` as `GeoipName` so GeoIP DAT verification
   and updates continue working alongside MMDB files (upstream PR #3275, with
   downstream tests).
-- **GeoSite matcher caching.** `GEOSITE` rules cache their resolved domain
+- **GeoSite matcher caching:** `GEOSITE` rules cache their resolved domain
   matcher by cache generation, avoiding repeated global cache lookups and
   per-lookup allocations while preserving reloads via `ClearGeoSiteCache`
   (upstream PR #3433).
-- **GeoData startup memory.** Raw GeoSite category domain slices are not retained
+- **GeoData startup memory:** Raw GeoSite category domain slices are not retained
   after matcher compilation, and concurrent cold GeoIP/GeoSite loads are
   capped at two.
 - **XHTTP compatibility:** corrected path/query handling, default padding and
   selected `sc-*` values for zero ranges, and import of numeric/string ranges
   and download XMUX settings from `extra`.
-- **REALITY version advertisement.** The client advertises `26.11.9` instead of
+- **Xray `raw` share links:** share-link conversion normalizes Xray's `raw`
+  transport to `tcp` in `vless://`, `vmess://` (both AEAD URIs and legacy
+  base64 JSON), and `trojan://`, enabling `headerType=http` handling on `raw`
+  `vless://` and `vmess://` links while leaving omitted `trojan://` `network`
+  fields unset.
+- **REALITY version advertisement:** The client advertises `26.11.9` instead of
   `1.8.2` for server-side `minVer` checks. It verifies REALITY certificates using
   Ed25519/HMAC-SHA512. Xray's optional `mldsa65Verify` would require a separate
   REALITY certificate check in the client. The uTLS ML-DSA patch covers the
@@ -205,15 +219,15 @@ clear disabled-feature errors rather than confusing decode failures:
   Request headers and TLS handshakes have a 15-second timeout, idle keep-alive
   connections close after 2 minutes, and the header-size limit is 256 KiB.
   Active requests and streaming responses have no overall read/write timeout.
-- **Startup logging.** Configuration milestones and successful controller,
+- **Startup logging:** Configuration milestones and successful controller,
   inbound, DNS, and TUN starts are written to standard output at `INFO`, even
   with `log-level: error` or `log-level: silent`. The TLS controller loads its
   client CA and ECH settings before opening the listener.
-- **Debug logging.** The core skips formatting `DEBUG` messages when neither
+- **Debug logging:** The core skips formatting `DEBUG` messages when neither
   standard output nor controller log subscribers request them.
-- **HTTP proxy authentication.** A `407` response closes the client connection
+- **HTTP proxy authentication:** A `407` response closes the client connection
   when the request body remains unread.
-- **WireGuard reloads.** A replacement device waits for the previous device to
+- **WireGuard reloads:** A replacement device waits for the previous device to
   close before starting, including during overlapping reloads.
 - **TPROXY UDP cleanup:** local sockets are released after 60 seconds of
   inactivity, with coordinated cleanup when sockets are replaced.
@@ -230,34 +244,50 @@ clear disabled-feature errors rather than confusing decode failures:
 - **Sniffer `skipList`:** zero-byte `EOF` and closed pre-connects before the
   first payload byte do not populate the 600-second sniffing skip cache for a
   destination IP and port.
-- **UI downloads.** External UI archive downloads require HTTP `2xx` responses,
+- **UI downloads:** External UI archive downloads require HTTP `2xx` responses,
   cap the archive size at 48 MiB, and reject ZIP or `tar.gz` archives with more
   than 10,000 entries.
-- **GEO updates and initial downloads.** The periodic GEO updater keeps
+- **GEO updates and initial downloads:** The periodic GEO updater keeps
   running even if startup timestamp lookup or the initial update fails
   (adapted from Citrus), retrying after half the update interval on failed
   updates. Initial geodata downloads require HTTP `2xx` responses before opening
   the target file, avoiding error pages on disk.
-- **XHTTP HTTP/2 dial coalescing.** Concurrent cold or stalled HTTP/2 dials
+- **XHTTP HTTP/2 dial coalescing:** Concurrent cold or stalled HTTP/2 dials
   for XHTTP transports share one leading attempt per address with TCP-progress
-  and backup-dial timers (ported from mihomo-proxy-ros via Prizrak-Core), so
-  `reuse-settings` `max-connections` bounds underlying sockets as well as
-  transports.
-- **Updated uTLS browser fingerprints.** `chrome` selects `HelloChrome_158`
-  from four IDs (155, 156, 157, 158) that share a Chrome 155-based ClientHello.
-  It sends `trust_anchors`. `edge` selects `HelloEdge_157`, which uses the
-  Chrome 155 spec with `trust_anchors` removed. `firefox` selects `HelloFirefox_161` from
-  three IDs (156, 160, 161) with the same ClientHello and a uniformly random
-  GREASE ECH encapsulated key. `ios` selects `HelloIOS_26`, which reuses
-  `HelloSafari_26_3`. uTLS also keeps the private keys for secondary classical
-  shares and shuffles the movable Chrome extensions uniformly with `crypto/rand`.
-  The [uTLS patch headers](patches/utls) give the specific profile, capture,
-  and implementation references.
-- **Go 1.27 and ML-DSA.** Default builds use the MetaCubeX Go 1.27 fork.
-  Chrome and Edge advertise ML-DSA-44, ML-DSA-65, and ML-DSA-87 on all supported
-  Go versions. If a server selects one of these schemes for `CertificateVerify`,
-  uTLS handles it on Go 1.27 and later. The Firefox profile advertises ECDSA
-  and RSA signature schemes.
+  and backup-dial timers, so `reuse-settings` `max-connections` bounds
+  underlying sockets as well as transports.
+- **Updated uTLS browser fingerprints:** `chrome` selects `HelloChrome_159`
+  from five IDs (155, 156, 157, 158, 159) that share a Chrome 155-based
+  ClientHello with `trust_anchors`. `edge` selects `HelloEdge_158` from two IDs
+  (157, 158) that share the Chrome 155 spec without `trust_anchors`. `firefox`
+  selects `HelloFirefox_162` from four IDs (156, 160, 161, 162) with the same
+  ClientHello and a uniformly random GREASE ECH encapsulated key. `ios` selects
+  `HelloIOS_26`, which reuses `HelloSafari_26_3`, and the `random` fingerprint
+  pool chooses Chrome (65%), Safari (20%), Edge (10%), or Firefox (5%). uTLS keeps the private
+  keys for secondary classical shares and shuffles the movable Chrome
+  extensions uniformly with `crypto/rand`. The [uTLS patch headers](patches/utls)
+  give the specific profile, capture, and implementation references.
+- **Go 1.27 and ML-DSA:** Default builds use the MetaCubeX Go 1.27 fork.
+  Chrome and Edge advertise ML-DSA-44, ML-DSA-65, and ML-DSA-87 on all
+  supported Go versions, while standard TLS 1.3 connections advertise them in
+  both `signature_algorithms` and `signature_algorithms_cert` and omit them
+  when `MaxVersion` is below TLS 1.3. Client and `utls.Server` handshakes
+  support ML-DSA on Go 1.27 and later while explicitly rejecting ML-DSA
+  certificates, client mTLS keys, and `ServerKeyExchange` schemes below
+  TLS 1.3; `generate_cert.go` also accepts `--mldsa`. The Firefox profile
+  advertises ECDSA and RSA signature schemes.
+- **uTLS ECH, resumption, and record fixes:** Restores ECH extensions on
+  marshal errors, fixes inner ECH padding, omits `pre_shared_key` on outer ECH
+  ClientHellos, skips export-only AEAD `0xFFFF`, honors ECH config skip flags,
+  and rejects real PSKs with custom ECH. Session resumption validates chains
+  even when `dnsName` is empty (honoring `InsecureSkipTimeVerify`), compressed
+  certificates reject truncated or trailing bytes, and full handshakes populate
+  `cert.Leaf` and `ConnectionState.LocalCertificate`. Key-update, retry-counter,
+  and record-read handling prevents alert deadlocks and Go 1.21+ read
+  allocations, validates hash availability, ignores unimplemented
+  `CurvePreferences` entries, wraps `KeyLogWriter` errors, prefers PKCS#8
+  private keys, and keeps RSA key-exchange and 3DES suites disabled with
+  server `MinVersion` defaulted to TLS 1.2.
 
 ## Releases
 
