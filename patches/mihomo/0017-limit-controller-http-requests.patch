@@ -78,7 +78,7 @@ diff --git a/hub/route/server_limits_test.go b/hub/route/server_limits_test.go
 new file mode 100644
 --- /dev/null
 +++ b/hub/route/server_limits_test.go
-@@ -0,0 +1,277 @@
+@@ -0,0 +1,279 @@
 +package route
 +
 +import (
@@ -116,7 +116,9 @@ new file mode 100644
 +	}
 +	// Keep the production deadline observable, without making a keep-alive test
 +	// take two minutes merely to prove that two minutes were configured.
-+	if !deadline.IsZero() && c.limit > 0 && duration > c.limit {
++	// Leave far-future sentinel deadlines untouched (metacubex/http v0.2+ uses
++	// one on background reads so wrappers can interrupt them).
++	if !deadline.IsZero() && c.limit > 0 && duration > c.limit && duration < 24*time.Hour {
 +		return time.Now().Add(c.limit)
 +	}
 +	return deadline
