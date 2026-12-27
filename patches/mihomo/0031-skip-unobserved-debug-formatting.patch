@@ -55,18 +55,6 @@ diff --git a/dns/doh.go b/dns/doh.go
 index b56d8ffd45..5b2432aff5 100644
 --- a/dns/doh.go
 +++ b/dns/doh.go
-@@ -36,9 +36,9 @@ const (
- 	// connections in HTTP transport.
- 	transportDefaultIdleConnTimeout = 5 * time.Minute
-
--	dialTimeout        = 10 * time.Second
-+	dialTimeout = 10 * time.Second
-
--	maxElapsedTime  = time.Second * 30
-+	maxElapsedTime = time.Second * 30
- )
-
- var DefaultHTTPVersions = []C.HTTPVersion{C.HTTPVersion11, C.HTTPVersion2}
 @@ -424,12 +424,16 @@ func (doh *dnsOverHTTPS) createTransport(ctx context.Context) (t http.RoundTripp
  		// upstream.
  		transportH3, err := doh.createTransportH3(ctx, tlsConfig)

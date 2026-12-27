@@ -1,13 +1,18 @@
-Validate controller WebSocket intervals before hijack and close leaked streams.
+Validate controller WebSocket intervals and handle client control frames
 
-Extract WebSocket disconnect tracking and interval validation into
-hub/route/websocket_stream.go using stdlib frame header parsing (no extra
-production imports). Reject invalid or overflowing /connections intervals
-before hijacking, close sockets on Flush failure and handler return, and
-exit /connections, /traffic, /memory, and /logs on peer disconnect.
+Reject invalid /connections intervals before hijacking and close sockets
+on upgrade flush failure, handler exit or peer disconnect. Keep request
+cancellation for plain HTTP streams.
+
+Adapt MetaCubeX/mihomo PR #3624 for /connections, /connections/count,
+/traffic, /memory and /logs. Read buffered frames after hijack, serialize
+complete writes, answer Ping, ignore Pong and acknowledge Close. Limit
+control replies and count snapshots to five seconds including queue time.
+
+https://github.com/MetaCubeX/mihomo/pull/3624
 
 diff --git a/hub/route/common.go b/hub/route/common.go
-index a0b9261..568bffe 100644
+index a0b9261..9ad6de7 100644
 --- a/hub/route/common.go
 +++ b/hub/route/common.go
 @@ -123,9 +123,12 @@ func wsUpgrade(r *http.Request, w http.ResponseWriter) (conn net.Conn, rw *bufio
@@ -25,8 +30,29 @@ index a0b9261..568bffe 100644
  }
  
  // wsWriteServerMessage writes message to w, considering that caller represents server side.
+@@ -155,19 +158,13 @@ func wsWriteServerMessage(w io.Writer, op byte, p []byte) error {
+ 	}
+ 
+ 	_, err := w.Write(bts[:n])
+-	if err != nil {
++	if err != nil || len(p) == 0 {
+ 		return err
+ 	}
+ 	_, err = w.Write(p)
+ 	return err
+ }
+ 
+-// wsWriteServerText is the same as wsWriteServerMessage with ws.OpText.
+-func wsWriteServerText(w io.Writer, p []byte) error {
+-	const opText = 0x1
+-	return wsWriteServerMessage(w, opText, p)
+-}
+-
+ // wsWriteServerBinary is the same as wsWriteServerMessage with ws.OpBinary.
+ func wsWriteServerBinary(w io.Writer, p []byte) error {
+ 	const opBinary = 0x2
 diff --git a/hub/route/connections.go b/hub/route/connections.go
-index 3a311b8..e9b1e5e 100644
+index 3a311b8..0bd8917 100644
 --- a/hub/route/connections.go
 +++ b/hub/route/connections.go
 @@ -29,16 +29,11 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
@@ -51,16 +77,24 @@ index 3a311b8..e9b1e5e 100644
  		interval = t
  	}
  
-+	conn, _, err := wsUpgrade(r, w)
++	conn, err := upgradeStream(r, w)
 +	if err != nil {
 +		return
 +	}
-+	defer conn.Close()
++	defer conn.close()
 +
  	buf := &bytes.Buffer{}
  	sendSnapshot := func() error {
  		buf.Reset()
-@@ -62,9 +63,10 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
+@@ -55,16 +56,17 @@ func getConnections(w http.ResponseWriter, r *http.Request) {
+ 			return err
+ 		}
+ 
+-		return wsWriteServerText(conn, buf.Bytes())
++		return conn.write(wsOpText, buf.Bytes(), 0)
+ 	}
+ 
+ 	if err := sendSnapshot(); err != nil {
  		return
  	}
  
@@ -72,19 +106,77 @@ index 3a311b8..e9b1e5e 100644
  		if err := sendSnapshot(); err != nil {
  			break
  		}
+diff --git a/hub/route/connections_count.go b/hub/route/connections_count.go
+index 01c4d6b..a351a06 100644
+--- a/hub/route/connections_count.go
++++ b/hub/route/connections_count.go
+@@ -36,13 +36,11 @@ func getConnectionCount(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 	}
+ 
+-	conn, _, err := wsUpgrade(r, w)
+-	if conn != nil {
+-		defer conn.Close()
+-	}
++	conn, err := upgradeStream(r, w)
+ 	if err != nil {
+ 		return
+ 	}
++	defer conn.close()
+ 	var buf bytes.Buffer
+ 	encoder := json.NewEncoder(&buf)
+ 	send := func() error {
+@@ -50,10 +48,7 @@ func getConnectionCount(w http.ResponseWriter, r *http.Request) {
+ 		if err := encoder.Encode(count()); err != nil {
+ 			return err
+ 		}
+-		if err := conn.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+-			return err
+-		}
+-		return wsWriteServerText(conn, buf.Bytes())
++		return conn.write(wsOpText, buf.Bytes(), 5*time.Second)
+ 	}
+ 	if send() != nil {
+ 		return
+@@ -62,6 +57,8 @@ func getConnectionCount(w http.ResponseWriter, r *http.Request) {
+ 	defer tick.Stop()
+ 	for {
+ 		select {
++		case <-conn.done:
++			return
+ 		case <-r.Context().Done():
+ 			return
+ 		case <-tick.C:
 diff --git a/hub/route/server.go b/hub/route/server.go
-index 0f64df4..41507d2 100644
+index 0f64df4..19329fa 100644
 --- a/hub/route/server.go
 +++ b/hub/route/server.go
-@@ -368,6 +368,7 @@ func traffic(w http.ResponseWriter, r *http.Request) {
+@@ -5,7 +5,6 @@ import (
+ 	"context"
+ 	"crypto/subtle"
+ 	"encoding/json"
+-	"net"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+@@ -361,13 +360,14 @@ func hello(w http.ResponseWriter, r *http.Request) {
+ }
+ 
+ func traffic(w http.ResponseWriter, r *http.Request) {
+-	var wsConn net.Conn
++	var wsConn *wsStream
+ 	if r.Header.Get("Upgrade") == "websocket" {
+ 		var err error
+-		wsConn, _, err = wsUpgrade(r, w)
++		wsConn, err = upgradeStream(r, w)
  		if err != nil {
  			return
  		}
-+		defer wsConn.Close()
++		defer wsConn.close()
  	}
  
  	if wsConn == nil {
-@@ -375,12 +376,13 @@ func traffic(w http.ResponseWriter, r *http.Request) {
+@@ -375,12 +375,13 @@ func traffic(w http.ResponseWriter, r *http.Request) {
  		render.Status(r, http.StatusOK)
  	}
  
@@ -99,15 +191,33 @@ index 0f64df4..41507d2 100644
  		buf.Reset()
  		up, down := t.Now()
  		upTotal, downTotal := t.Total()
-@@ -414,6 +416,7 @@ func memory(w http.ResponseWriter, r *http.Request) {
+@@ -397,7 +398,7 @@ func traffic(w http.ResponseWriter, r *http.Request) {
+ 			_, err = w.Write(buf.Bytes())
+ 			w.(http.Flusher).Flush()
+ 		} else {
+-			err = wsWriteServerText(wsConn, buf.Bytes())
++			err = wsConn.write(wsOpText, buf.Bytes(), 0)
+ 		}
+ 
+ 		if err != nil {
+@@ -407,13 +408,14 @@ func traffic(w http.ResponseWriter, r *http.Request) {
+ }
+ 
+ func memory(w http.ResponseWriter, r *http.Request) {
+-	var wsConn net.Conn
++	var wsConn *wsStream
+ 	if r.Header.Get("Upgrade") == "websocket" {
+ 		var err error
+-		wsConn, _, err = wsUpgrade(r, w)
++		wsConn, err = upgradeStream(r, w)
  		if err != nil {
  			return
  		}
-+		defer wsConn.Close()
++		defer wsConn.close()
  	}
  
  	if wsConn == nil {
-@@ -421,12 +424,13 @@ func memory(w http.ResponseWriter, r *http.Request) {
+@@ -421,12 +423,13 @@ func memory(w http.ResponseWriter, r *http.Request) {
  		render.Status(r, http.StatusOK)
  	}
  
@@ -122,15 +232,33 @@ index 0f64df4..41507d2 100644
  		buf.Reset()
  
  		inuse := t.Memory()
-@@ -490,6 +494,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
+@@ -440,7 +443,7 @@ func memory(w http.ResponseWriter, r *http.Request) {
+ 			_, err = w.Write(buf.Bytes())
+ 			w.(http.Flusher).Flush()
+ 		} else {
+-			err = wsWriteServerText(wsConn, buf.Bytes())
++			err = wsConn.write(wsOpText, buf.Bytes(), 0)
+ 		}
+ 
+ 		if err != nil {
+@@ -483,13 +486,14 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
+ 
+-	var wsConn net.Conn
++	var wsConn *wsStream
+ 	if r.Header.Get("Upgrade") == "websocket" {
+ 		var err error
+-		wsConn, _, err = wsUpgrade(r, w)
++		wsConn, err = upgradeStream(r, w)
  		if err != nil {
  			return
  		}
-+		defer wsConn.Close()
++		defer wsConn.close()
  	}
  
  	if wsConn == nil {
-@@ -497,6 +502,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
+@@ -497,6 +501,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
  		render.Status(r, http.StatusOK)
  	}
  
@@ -138,7 +266,7 @@ index 0f64df4..41507d2 100644
  	ch := make(chan log.Event, 1024)
  	sub := log.SubscribeLevel(level)
  	defer log.UnSubscribe(sub)
-@@ -512,7 +518,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
+@@ -512,7 +517,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
  		close(ch)
  	}()
  
@@ -147,12 +275,21 @@ index 0f64df4..41507d2 100644
  		if logM.LogLevel < level {
  			continue
  		}
+@@ -545,7 +550,7 @@ func getLogs(w http.ResponseWriter, r *http.Request) {
+ 			_, err = w.Write(buf.Bytes())
+ 			w.(http.Flusher).Flush()
+ 		} else {
+-			err = wsWriteServerText(wsConn, buf.Bytes())
++			err = wsConn.write(wsOpText, buf.Bytes(), 0)
+ 		}
+ 
+ 		if err != nil {
 diff --git a/hub/route/websocket_cleanup_test.go b/hub/route/websocket_cleanup_test.go
 new file mode 100644
-index 0000000..ea3e72b
+index 0000000..1844c0a
 --- /dev/null
 +++ b/hub/route/websocket_cleanup_test.go
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,157 @@
 +package route
 +
 +import (
@@ -220,7 +357,8 @@ index 0000000..ea3e72b
 +			}()
 +
 +			_ = client.SetDeadline(time.Now().Add(3 * time.Second))
-+			resp, err := http.ReadResponse(bufio.NewReader(client), req)
++			reader := bufio.NewReader(client)
++			resp, err := http.ReadResponse(reader, req)
 +			if err != nil {
 +				t.Fatal(err)
 +			}
@@ -232,14 +370,11 @@ index 0000000..ea3e72b
 +				if err := ws.WriteFrame(client, ws.MaskFrame(ws.NewPingFrame([]byte("hi")))); err != nil {
 +					t.Fatal(err)
 +				}
-+				select {
-+				case <-done:
-+					t.Fatal("getLogs exited on Ping frame before Close")
-+				case <-time.After(20 * time.Millisecond):
-+				}
++				expectWSControl(t, reader, ws.OpPong, []byte("hi"))
 +				if err := ws.WriteFrame(client, ws.MaskFrame(ws.NewCloseFrame(ws.NewCloseFrameBody(ws.StatusNormalClosure, "")))); err != nil {
 +					t.Fatal(err)
 +				}
++				expectWSControl(t, reader, ws.OpClose, ws.NewCloseFrameBody(ws.StatusNormalClosure, ""))
 +			} else {
 +				_ = client.Close()
 +			}
@@ -312,12 +447,228 @@ index 0000000..ea3e72b
 +		t.Fatal("getConnections did not stop immediately on WebSocket disconnect")
 +	}
 +}
+diff --git a/hub/route/websocket_control_test.go b/hub/route/websocket_control_test.go
+new file mode 100644
+index 0000000..f17f852
+--- /dev/null
++++ b/hub/route/websocket_control_test.go
+@@ -0,0 +1,210 @@
++package route
++
++import (
++	"bufio"
++	"bytes"
++	"io"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/gobwas/ws"
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptest"
++)
++
++func expectWSControl(t *testing.T, r *bufio.Reader, op ws.OpCode, payload []byte) {
++	t.Helper()
++	for {
++		frame, err := ws.ReadFrame(r)
++		if err != nil {
++			t.Fatalf("reading control reply: %v", err)
++		}
++		if frame.Header.OpCode == ws.OpText {
++			continue // A scheduled snapshot can win the race with a ping.
++		}
++		if frame.Header.OpCode != op || !frame.Header.Fin || frame.Header.Masked || !bytes.Equal(frame.Payload, payload) {
++			t.Fatalf("unexpected reply to control frame, opcode %d, length %d", frame.Header.OpCode, len(frame.Payload))
++		}
++		return
++	}
++}
++
++func TestRouteWSControl(t *testing.T) {
++	for _, tc := range []struct {
++		name     string
++		handler  http.HandlerFunc
++		snapshot bool
++	}{
++		{"traffic", traffic, false},
++		{"memory", memory, false},
++		{"connections", getConnections, true},
++		{"count", getConnectionCount, true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			countTestManager(t)
++			server, client := net.Pipe()
++			defer server.Close()
++			defer client.Close()
++			client.SetDeadline(time.Now().Add(3 * time.Second))
++			req := newRouteWSRequest(t, "/?interval=60000")
++			rec := &memoryHijackRecorder{ResponseRecorder: httptest.NewRecorder(), conn: server}
++			done := make(chan struct{})
++			go func() {
++				defer close(done)
++				tc.handler(rec, req)
++			}()
++			r := bufio.NewReader(client)
++			resp, err := http.ReadResponse(r, req)
++			if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
++				t.Fatal("upgrade failed")
++			}
++			if tc.snapshot {
++				if f, err := ws.ReadFrame(r); err != nil || f.Header.OpCode != ws.OpText {
++					t.Fatal("missing initial snapshot")
++				}
++			}
++			send := func(f ws.Frame) {
++				t.Helper()
++				var b bytes.Buffer
++				if err := ws.WriteFrame(&b, ws.MaskFrame(f)); err != nil {
++					t.Fatal(err)
++				}
++				if _, err := client.Write(b.Bytes()); err != nil {
++					t.Fatal(err)
++				}
++			}
++			send(ws.NewPongFrame([]byte("unsolicited")))
++			send(ws.NewBinaryFrame(make([]byte, 126)))
++			send(ws.NewPingFrame(nil))
++			expectWSControl(t, r, ws.OpPong, nil)
++			send(ws.NewCloseFrame(ws.NewCloseFrameBody(ws.StatusNormalClosure, "done")))
++			expectWSControl(t, r, ws.OpClose, ws.NewCloseFrameBody(ws.StatusNormalClosure, ""))
++			select {
++			case <-done:
++			case <-time.After(time.Second):
++				t.Fatal("stream still open after close")
++			}
++		})
++	}
++}
++
++type bufferedWSRecorder struct {
++	*memoryHijackRecorder
++	input io.Reader
++}
++
++func (w *bufferedWSRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
++	return w.conn, bufio.NewReadWriter(bufio.NewReader(io.MultiReader(w.input, w.conn)), bufio.NewWriter(w.conn)), nil
++}
++
++func TestRouteWSBufferedPing(t *testing.T) {
++	var input bytes.Buffer
++	want := bytes.Repeat([]byte{0x42}, 125)
++	if err := ws.WriteFrame(&input, ws.MaskFrame(ws.NewPingFrame(bytes.Clone(want)))); err != nil {
++		t.Fatal(err)
++	}
++	server, client := net.Pipe()
++	defer server.Close()
++	defer client.Close()
++	client.SetDeadline(time.Now().Add(2 * time.Second))
++	rec := &bufferedWSRecorder{&memoryHijackRecorder{ResponseRecorder: httptest.NewRecorder(), conn: server}, &input}
++	req := newRouteWSRequest(t, "/")
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		traffic(rec, req)
++	}()
++	r := bufio.NewReader(client)
++	if resp, err := http.ReadResponse(r, req); err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
++		t.Fatal("upgrade failed")
++	}
++	expectWSControl(t, r, ws.OpPong, want)
++	client.Close()
++	select {
++	case <-done:
++	case <-time.After(time.Second):
++		t.Fatal("stream did not stop on EOF")
++	}
++}
++
++func TestRouteWSRejectInvalidControl(t *testing.T) {
++	for name, header := range map[string][]byte{
++		"unmasked":         {0x89, 0},
++		"fragmented":       {0x09, 0x80},
++		"reserved bit":     {0xc9, 0x80},
++		"reserved opcode":  {0x8b, 0x80},
++		"oversized":        {0x89, 0xfe},
++		"short close code": {0x88, 0x81},
++	} {
++		t.Run(name, func(t *testing.T) {
++			server, client := net.Pipe()
++			defer client.Close()
++			s := &wsStream{conn: server, done: make(chan struct{})}
++			defer s.close()
++			go s.readFrames(server)
++			client.SetDeadline(time.Now().Add(2 * time.Second))
++			if _, err := client.Write(header); err != nil {
++				t.Fatal(err)
++			}
++			select {
++			case <-s.done:
++			case <-time.After(time.Second):
++				t.Fatal("did not reject invalid frame header")
++			}
++		})
++	}
++}
++
++func TestRouteWSControlDuringSnapshot(t *testing.T) {
++	server, client := net.Pipe()
++	defer client.Close()
++	s := &wsStream{conn: server, done: make(chan struct{})}
++	defer s.close()
++	client.SetDeadline(time.Now().Add(3 * time.Second))
++	go s.readFrames(server)
++	snapshot := bytes.Repeat([]byte("x"), 512)
++	sent := make(chan error, 1)
++	go func() { sent <- s.write(wsOpText, snapshot, 0) }()
++	r := bufio.NewReader(client)
++	hdr, err := ws.ReadHeader(r)
++	if err != nil || hdr.OpCode != ws.OpText || hdr.Length != int64(len(snapshot)) {
++		t.Fatal("missing snapshot header")
++	}
++	if err := ws.WriteFrame(client, ws.MaskFrame(ws.NewPingFrame([]byte("hi")))); err != nil {
++		t.Fatal(err)
++	}
++	data := make([]byte, len(snapshot))
++	if _, err := io.ReadFull(r, data); err != nil || !bytes.Equal(data, snapshot) {
++		t.Fatal("interleaved snapshot and control frame")
++	}
++	if err := <-sent; err != nil {
++		t.Fatal(err)
++	}
++	expectWSControl(t, r, ws.OpPong, []byte("hi"))
++}
++
++func TestRouteWSControlTimeoutBehindSnapshot(t *testing.T) {
++	server, client := net.Pipe()
++	defer client.Close()
++	s := &wsStream{conn: server, done: make(chan struct{})}
++	defer s.close()
++	client.SetDeadline(time.Now().Add(2 * time.Second))
++	sent := make(chan error, 2)
++	go func() { sent <- s.write(wsOpText, []byte("snapshot"), 0) }()
++	// Read the header only. The snapshot writer now holds the lock.
++	if _, err := ws.ReadHeader(client); err != nil {
++		t.Fatal(err)
++	}
++	go func() { sent <- s.write(wsOpPong, nil, 50*time.Millisecond) }()
++	for i := 0; i < 2; i++ {
++		select {
++		case err := <-sent:
++			if err == nil {
++				t.Fatal("write succeeded without a reader")
++			}
++		case <-time.After(time.Second):
++			t.Fatal("blocked write outlived control timeout")
++		}
++	}
++}
 diff --git a/hub/route/websocket_stream.go b/hub/route/websocket_stream.go
 new file mode 100644
-index 0000000..a1c459b
+index 0000000..1cf1ee1
 --- /dev/null
 +++ b/hub/route/websocket_stream.go
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,170 @@
 +package route
 +
 +import (
@@ -325,67 +676,146 @@ index 0000000..a1c459b
 +	"io"
 +	"math"
 +	"net"
++	"sync"
 +	"time"
 +
 +	"github.com/metacubex/http"
 +)
 +
-+const wsOpClose = 0x8
++const (
++	wsOpText         = 0x1
++	wsOpClose        = 0x8
++	wsOpPing         = 0x9
++	wsOpPong         = 0xa
++	wsControlTimeout = 5 * time.Second
++)
 +
 +func isValidConnectionsInterval(ms int) bool {
 +	return ms > 0 && time.Duration(ms) <= math.MaxInt64/time.Millisecond
 +}
 +
-+// streamDisconnect closes the returned channel when the HTTP request is canceled
-+// or the upgraded WebSocket peer closes the connection.
-+func streamDisconnect(r *http.Request, wsConn net.Conn) <-chan struct{} {
-+	if wsConn == nil {
-+		return r.Context().Done()
-+	}
-+	done := make(chan struct{})
-+	go func() {
-+		defer close(done)
-+		discardWSIncoming(wsConn)
-+	}()
-+	return done
++type wsStream struct {
++	conn    net.Conn
++	done    chan struct{}
++	once    sync.Once
++	writeMu sync.Mutex
 +}
 +
-+func discardWSIncoming(wsConn net.Conn) {
++func upgradeStream(r *http.Request, w http.ResponseWriter) (*wsStream, error) {
++	conn, rw, err := wsUpgrade(r, w)
++	if err != nil {
++		return nil, err
++	}
++	s := &wsStream{conn: conn, done: make(chan struct{})}
++	// Hijack may already have buffered the first frame.
++	go s.readFrames(rw.Reader)
++	return s, nil
++}
++
++func (s *wsStream) close() {
++	s.once.Do(func() {
++		close(s.done)
++		_ = s.conn.Close()
++	})
++}
++
++func streamDisconnect(r *http.Request, s *wsStream) <-chan struct{} {
++	if s == nil {
++		return r.Context().Done()
++	}
++	return s.done
++}
++
++func (s *wsStream) write(op byte, payload []byte, timeout time.Duration) error {
++	// Include time queued behind a snapshot the peer stopped reading.
++	if timeout > 0 {
++		timer := time.AfterFunc(timeout, s.close)
++		defer timer.Stop()
++	}
++	// A Pong between a frame header and its payload would be a little too helpful.
++	s.writeMu.Lock()
++	defer s.writeMu.Unlock()
++	select {
++	case <-s.done:
++		return net.ErrClosed
++	default:
++	}
++	err := wsWriteServerMessage(s.conn, op, payload)
++	if err != nil || op == wsOpClose {
++		s.close()
++	}
++	return err
++}
++
++func (s *wsStream) readFrames(r io.Reader) {
++	defer s.close()
 +	var hdr [2]byte
 +	var ext [8]byte
++	var mask [4]byte
++	var ctrl [125]byte
 +	for {
-+		if _, err := io.ReadFull(wsConn, hdr[:]); err != nil {
++		if _, err := io.ReadFull(r, hdr[:]); err != nil {
 +			return
 +		}
 +		opcode := hdr[0] & 0x0f
-+		masked := hdr[1]&0x80 != 0
 +		length := uint64(hdr[1] & 0x7f)
++		// No extensions are negotiated, and clients must mask every frame.
++		if hdr[0]&0x70 != 0 || hdr[1]&0x80 == 0 {
++			return
++		}
++		switch opcode {
++		case wsOpClose, wsOpPing, wsOpPong:
++			if hdr[0]&0x80 == 0 || length > 125 || (opcode == wsOpClose && length == 1) {
++				return
++			}
++		case 0, wsOpText, 2: // Continuation, text or binary. These streams only publish data.
++		default:
++			return
++		}
 +		switch length {
 +		case 126:
-+			if _, err := io.ReadFull(wsConn, ext[:2]); err != nil {
++			if _, err := io.ReadFull(r, ext[:2]); err != nil {
 +				return
 +			}
 +			length = uint64(binary.BigEndian.Uint16(ext[:2]))
++			if length < 126 {
++				return
++			}
 +		case 127:
-+			if _, err := io.ReadFull(wsConn, ext[:8]); err != nil {
++			if _, err := io.ReadFull(r, ext[:]); err != nil {
 +				return
 +			}
-+			length = binary.BigEndian.Uint64(ext[:8])
-+		}
-+		if masked {
-+			if _, err := io.ReadFull(wsConn, ext[:4]); err != nil {
++			length = binary.BigEndian.Uint64(ext[:])
++			if length <= math.MaxUint16 || length > math.MaxInt64 {
 +				return
 +			}
 +		}
-+		if length > math.MaxInt64 {
++		if _, err := io.ReadFull(r, mask[:]); err != nil {
 +			return
 +		}
-+		if length > 0 {
-+			if _, err := io.CopyN(io.Discard, wsConn, int64(length)); err != nil {
++		if opcode < wsOpClose {
++			if _, err := io.CopyN(io.Discard, r, int64(length)); err != nil {
 +				return
 +			}
++			continue
 +		}
-+		if opcode == wsOpClose {
++		payload := ctrl[:length]
++		if _, err := io.ReadFull(r, payload); err != nil {
++			return
++		}
++		for i := range payload {
++			payload[i] ^= mask[i%4]
++		}
++		switch opcode {
++		case wsOpPing:
++			if s.write(wsOpPong, payload, wsControlTimeout) != nil {
++				return
++			}
++		case wsOpClose:
++			if len(payload) > 2 {
++				payload = payload[:2]
++			}
++			_ = s.write(wsOpClose, payload, wsControlTimeout)
 +			return
 +		}
 +	}

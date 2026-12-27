@@ -25,7 +25,7 @@ index 252d4b4..b8bc486 100644
  }
  
  type HealthCheck struct {
-@@ -67,7 +68,7 @@ func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
+@@ -75,7 +76,7 @@ func (hc *HealthCheck) snapshotProxies() []C.Proxy {
  
  func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
  	url = strings.TrimSpace(url)
@@ -116,7 +116,7 @@ index 252d4b4..b8bc486 100644
  }
  
  func (hc *HealthCheck) auto() bool {
-@@ -165,26 +204,18 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+@@ -174,26 +213,18 @@ func (hc *HealthCheck) execute(b *errgroup.Group, proxies []C.Proxy, url, uid st
  		return
  	}
  
@@ -136,7 +136,7 @@ index 252d4b4..b8bc486 100644
 +		filters = compileExtraFilters(option)
  	}
  
- 	for _, proxy := range hc.proxies {
+ 	for _, proxy := range proxies {
  		// skip proxies that do not require health check
 -		if filterReg != nil {
 -			if match, _ := filterReg.MatchString(proxy.Name()); !match {

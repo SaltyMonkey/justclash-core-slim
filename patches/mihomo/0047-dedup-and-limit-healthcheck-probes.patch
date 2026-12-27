@@ -13,11 +13,31 @@ When a probe owner is canceled, an active waiter can retry. Canceled
 probes are excluded from the freshness cache, and a timer expires cached
 entries even when the controller is idle.
 
+Guard HealthCheck.proxies with hc.mu and snapshot it once per check
+round so concurrent provider updates cannot race with health checks
+(https://github.com/MetaCubeX/mihomo/pull/3239).
+
 diff --git a/adapter/provider/healthcheck.go b/adapter/provider/healthcheck.go
 index 822a00d..252d4b4 100644
 --- a/adapter/provider/healthcheck.go
 +++ b/adapter/provider/healthcheck.go
-@@ -121,33 +121,44 @@ func (hc *HealthCheck) touch() {
+@@ -62,7 +62,15 @@ func (hc *HealthCheck) process() {
+ }
+ 
+ func (hc *HealthCheck) setProxies(proxies []C.Proxy) {
++	hc.mu.Lock()
+ 	hc.proxies = proxies
++	hc.mu.Unlock()
++}
++
++func (hc *HealthCheck) snapshotProxies() []C.Proxy {
++	hc.mu.Lock()
++	defer hc.mu.Unlock()
++	return hc.proxies
+ }
+ 
+ func (hc *HealthCheck) registerHealthCheckTask(url string, expectedStatus utils.IntRanges[uint16], filter string, interval uint) {
+@@ -121,33 +129,45 @@ func (hc *HealthCheck) touch() {
  }
  
  func (hc *HealthCheck) check() {
@@ -25,12 +45,14 @@ index 822a00d..252d4b4 100644
 +}
 +
 +func (hc *HealthCheck) checkWithForce(force bool) {
- 	if len(hc.proxies) == 0 {
+-	if len(hc.proxies) == 0 {
++	if len(hc.snapshotProxies()) == 0 {
  		return
  	}
  
 -	_, _, _ = hc.singleDo.Do(func() (struct{}, error) {
 +	run := func() {
++		proxies := hc.snapshotProxies()
  		id := utils.NewUUIDV4().String()
  		log.Debugln("Start New Health Checking {%s}", id)
  		b := new(errgroup.Group)
@@ -40,13 +62,13 @@ index 822a00d..252d4b4 100644
  		// execute default health check
  		option := &extraOption{filters: nil, expectedStatus: hc.expectedStatus}
 -		hc.execute(b, hc.url, id, option)
-+		hc.execute(b, hc.url, id, option, force)
++		hc.execute(b, proxies, hc.url, id, option, force)
  
  		// execute extra health check
  		if len(hc.extra) != 0 {
  			for url, option := range hc.extra {
 -				hc.execute(b, url, id, option)
-+				hc.execute(b, url, id, option, force)
++				hc.execute(b, proxies, url, id, option, force)
  			}
  		}
  		_ = b.Wait()
@@ -63,11 +85,22 @@ index 822a00d..252d4b4 100644
  }
  
 -func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption) {
-+func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extraOption, force bool) {
++func (hc *HealthCheck) execute(b *errgroup.Group, proxies []C.Proxy, url, uid string, option *extraOption, force bool) {
  	url = strings.TrimSpace(url)
  	if len(url) == 0 {
  		log.Debugln("Health Check has been skipped due to testUrl is empty, {%s}", uid)
-@@ -178,11 +189,7 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+@@ -168,20 +188,16 @@ func (hc *HealthCheck) execute(b *errgroup.Group, url, uid string, option *extra
+ 		}
+ 	}
+ 
+-	for _, proxy := range hc.proxies {
++	for _, proxy := range proxies {
+ 		// skip proxies that do not require health check
+ 		if filterReg != nil {
+ 			if match, _ := filterReg.MatchString(proxy.Name()); !match {
+ 				continue
+ 			}
+ 		}
  
  		p := proxy
  		b.Go(func() error {
@@ -80,6 +113,46 @@ index 822a00d..252d4b4 100644
  			return nil
  		})
  	}
+diff --git a/adapter/provider/healthcheck_test.go b/adapter/provider/healthcheck_test.go
+new file mode 100644
+index 0000000000..479873a076
+--- /dev/null
++++ b/adapter/provider/healthcheck_test.go
+@@ -0,0 +1,34 @@
++package provider
++
++import (
++	"testing"
++
++	"github.com/metacubex/mihomo/adapter"
++	"github.com/metacubex/mihomo/adapter/outbound"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++// A provider starts its health check before it loads its proxies (baseProvider.Initial runs
++// `go process()`, then Fetcher.Initial calls setProxies), and a subscription update replaces
++// them while a round may be walking them. Run with -race: every round and every replacement
++// here overlap.
++func TestHealthCheckProxiesCanBeReplacedDuringARound(t *testing.T) {
++	var proxies []C.Proxy
++	for i := 0; i < 8; i++ {
++		proxies = append(proxies, adapter.NewProxy(outbound.NewDirect()))
++	}
++	hc := NewHealthCheck(nil, "http://127.0.0.1:1/", 1, 300, true, nil)
++	defer hc.close()
++
++	replaced := make(chan struct{})
++	go func() {
++		defer close(replaced)
++		for i := 0; i < 64; i++ {
++			hc.setProxies(proxies[:i%len(proxies)+1])
++		}
++	}()
++	for i := 0; i < 32; i++ {
++		hc.check()
++	}
++	<-replaced
++}
 diff --git a/adapter/provider/healthcheck_controller.go b/adapter/provider/healthcheck_controller.go
 new file mode 100644
 index 0000000..6a7f309

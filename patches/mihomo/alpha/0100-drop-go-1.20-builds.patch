@@ -29,7 +29,7 @@ diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
 -
 -          # only for test
 -          - { goos: linux, goarch: '386', output: '386-go120', goversion: '1.20' }
--          - { goos: linux, goarch: amd64, goamd64: v1, output: amd64-v1-go120, goversion: '1.20', test: test }
+-          - { goos: linux, goarch: amd64, goamd64: v1, output: amd64-v1-go120, goversion: '1.20' }
 -          - { goos: linux, goarch: amd64, goamd64: v2, output: amd64-v2-go120, goversion: '1.20' }
 -          - { goos: linux, goarch: amd64, goamd64: v3, output: amd64-v3-go120, goversion: '1.20' }
  

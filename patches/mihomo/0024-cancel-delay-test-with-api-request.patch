@@ -1,15 +1,28 @@
-Cancel an individual proxy delay test when its API request is cancelled.
-Based on upstream PR: https://github.com/MetaCubeX/mihomo/pull/3317
-Source commit: cb53dce54b77a77dae98dd57bdc1f94bca77ae8a
+Respect request cancellation and 32-bit timeouts in proxy delay tests
 
-Derive the delay context from r.Context() while retaining the query timeout.
-The shared handler also serves individual provider proxy health checks.
-Deterministic tests check cancellation, an earlier request deadline and the
-query timeout without opening a listener or making an outbound connection.
+Derive the delay context from r.Context() so disconnects and earlier
+deadlines cancel the probe. Parse the millisecond timeout with the same
+signed 32-bit range as the group endpoint. This handler also serves
+individual provider proxy health checks.
+
+Test cancellation, deadlines and range boundaries without opening a
+listener or waiting for a conveniently short 24-day timeout.
+
+https://github.com/MetaCubeX/mihomo/pull/3317
+https://github.com/MetaCubeX/mihomo/pull/3622
 
 diff --git a/hub/route/proxies.go b/hub/route/proxies.go
 --- a/hub/route/proxies.go
 +++ b/hub/route/proxies.go
+@@ -106,7 +106,7 @@
+ func getProxyDelay(w http.ResponseWriter, r *http.Request) {
+ 	query := r.URL.Query()
+ 	url := query.Get("url")
+-	timeout, err := strconv.ParseInt(query.Get("timeout"), 10, 16)
++	timeout, err := strconv.ParseInt(query.Get("timeout"), 10, 32)
+ 	if err != nil {
+ 		render.Status(r, http.StatusBadRequest)
+ 		render.JSON(w, r, ErrBadRequest)
 @@ -122,7 +122,9 @@
  
  	proxy := r.Context().Value(CtxKeyProxy).(C.Proxy)
@@ -111,6 +124,68 @@ new file mode 100644
 +			}
 +			if recorder.Code != http.StatusGatewayTimeout {
 +				t.Fatalf("status = %d, want %d", recorder.Code, http.StatusGatewayTimeout)
++			}
++		})
++	}
++}
+diff --git a/hub/route/proxies_timeout_test.go b/hub/route/proxies_timeout_test.go
+new file mode 100644
+--- /dev/null
++++ b/hub/route/proxies_timeout_test.go
+@@ -0,0 +1,57 @@
++package route
++
++import (
++	"context"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/common/utils"
++	C "github.com/metacubex/mihomo/constant"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptest"
++)
++
++type timeoutProbe struct {
++	C.Proxy
++	deadline time.Time
++}
++
++func (p *timeoutProbe) URLTest(ctx context.Context, _ string, _ utils.IntRanges[uint16]) (uint16, error) {
++	p.deadline, _ = ctx.Deadline()
++	return 1, nil
++}
++
++func TestGetProxyDelayTimeoutRange(t *testing.T) {
++	for _, tc := range []struct {
++		input string
++		ms    int64
++	}{
++		{"32767", 32767},
++		{"32768", 32768},
++		{"60000", 60000},
++		{"2147483647", 2147483647},
++		{"2147483648", 0},
++		{"invalid", 0},
++	} {
++		t.Run(tc.input, func(t *testing.T) {
++			p := &timeoutProbe{}
++			req := httptest.NewRequest(http.MethodGet, "/proxies/test/delay?timeout="+tc.input, nil)
++			req = req.WithContext(context.WithValue(req.Context(), CtxKeyProxy, C.Proxy(p)))
++			rec := httptest.NewRecorder()
++			start := time.Now()
++			getProxyDelay(rec, req)
++			end := time.Now()
++			if tc.ms == 0 {
++				if rec.Code != http.StatusBadRequest || !p.deadline.IsZero() {
++					t.Fatalf("invalid timeout reached probe or returned status %d", rec.Code)
++				}
++				return
++			}
++			want := time.Duration(tc.ms) * time.Millisecond
++			if rec.Code != http.StatusOK || p.deadline.Before(start.Add(want)) || p.deadline.After(end.Add(want)) {
++				t.Fatalf("timeout %s ms: status %d, incorrect deadline", tc.input, rec.Code)
 +			}
 +		})
 +	}

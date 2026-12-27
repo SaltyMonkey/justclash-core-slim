@@ -7,8 +7,8 @@ underlying TCP/TLS sockets alongside reuse-settings max-connections.
 
 Ported from Medium1992/mihomo-proxy-ros (6e96723) via
 legiz-ru/Prizrak-Core (db6db32d..2c12a686), adapting tests to the
-stable and Alpha NewTransport signatures and omitting packet-up
-request-body replay tests.
+stable and Alpha NewTransport signatures, and including packet-up
+request.GetBody replay support for H2 REFUSED_STREAM retries.
 
 diff --git a/transport/xhttp/client.go b/transport/xhttp/client.go
 index 51f3163..f204ec0 100644
@@ -1352,7 +1352,7 @@ new file mode 100644
 index 0000000..cf3b562
 --- /dev/null
 +++ b/transport/xhttp/dial_coalesce_more_test.go
-@@ -0,0 +1,454 @@
+@@ -0,0 +1,456 @@
 +//go:build go1.24
 +
 +package xhttp
@@ -1580,7 +1580,7 @@ index 0000000..cf3b562
 +	}
 +}
 +
-+// CloseHttp2Connections is reachable through the wrapper and drops live connections.
++// CloseAllConnections (or CloseHttp2Connections on older http) is reachable through the wrapper and drops live connections.
 +func TestCoalesceDialsCloseTransportClosesConns(t *testing.T) {
 +	leakCheck(t)
 +	addr := h2TestServer(t, 0, func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
@@ -1590,8 +1590,10 @@ index 0000000..cf3b562
 +	if failed, _ := burst(rt, 20, 5*time.Second); failed != 0 {
 +		t.Fatalf("%d of 20 requests failed", failed)
 +	}
-+	if _, ok := rt.(interface{ CloseHttp2Connections() }); !ok {
-+		t.Fatal("wrapper hides CloseHttp2Connections")
++	_, hasH2 := rt.(interface{ CloseHttp2Connections() })
++	_, hasAll := rt.(interface{ CloseAllConnections() })
++	if !hasH2 && !hasAll {
++		t.Fatal("wrapper hides CloseAllConnections/CloseHttp2Connections")
 +	}
 +	httputils.CloseTransport(rt)
 +	waitFor(t, "connections to close", 2*time.Second, func() bool { return d.open.Load() == 0 })
@@ -3087,5 +3089,105 @@ index 0000000..077c1fa
 +	rt.finish()
 +	if _, _, done := rt.startDial(); !done {
 +		t.Fatal("a dial after RoundTrip returned was not refused")
++	}
++}
+diff --git a/transport/xhttp/config.go b/transport/xhttp/config.go
+--- a/transport/xhttp/config.go
++++ b/transport/xhttp/config.go
+@@ -551,6 +551,7 @@
+ 	if dataPlacement == PlacementBody || dataPlacement == PlacementAuto {
+ 		request.Header = c.GetRequestHeader()
+ 		request.Body = io.NopCloser(bytes.NewReader(data))
+ 		request.ContentLength = int64(len(data))
++		request.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil }
+ 	} else {
+ 		request.Body = nil
+diff --git a/transport/xhttp/dial_coalesce_packetup_test.go b/transport/xhttp/dial_coalesce_packetup_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/xhttp/dial_coalesce_packetup_test.go
+@@ -0,0 +1,84 @@
++package xhttp
++
++import (
++	"bytes"
++	"io"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptest"
++)
++
++// Packet-up bodies are replayable: GetBody returns the same bytes on every
++// call. Header-carried packets have no body to replay.
++func TestCoalesceDialsPacketUpGetBody(t *testing.T) {
++	data := []byte("packet-up payload")
++	req, err := http.NewRequest("POST", "https://example.com/xhttp", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cfg := &Config{Host: "example.com", Path: "/xhttp", Mode: "packet-up"}
++	if err := cfg.FillPacketRequest(req, "session", "0", data); err != nil {
++		t.Fatal(err)
++	}
++	if req.GetBody == nil {
++		t.Fatal("packet-up request has no GetBody")
++	}
++	for i := 0; i < 2; i++ {
++		body, err := req.GetBody()
++		if err != nil {
++			t.Fatal(err)
++		}
++		got, err := io.ReadAll(body)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if !bytes.Equal(got, data) {
++			t.Fatalf("GetBody #%d returned %q, want %q", i+1, got, data)
++		}
++	}
++
++	req, err = http.NewRequest("POST", "https://example.com/xhttp", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cfg = &Config{Host: "example.com", Path: "/xhttp", Mode: "packet-up", UplinkDataPlacement: PlacementHeader}
++	if err := cfg.FillPacketRequest(req, "session", "0", data); err != nil {
++		t.Fatal(err)
++	}
++	if req.Body != nil || req.GetBody != nil {
++		t.Fatal("packet-up request with data in headers has a body")
++	}
++}
++
++// A server with a stream limit lower than the client's pre-SETTINGS burst
++// refuses excess streams on a fresh connection, and net/http retries the
++// refused packet-up POSTs. Every session must complete instead of stalling.
++func TestCoalesceDialsPacketUpLowStreamLimit(t *testing.T) {
++	leakCheck(t)
++	handler, err := NewServerHandler(ServerOption{
++		Config: Config{Path: "/xhttp", Mode: "packet-up"},
++		ConnHandler: func(conn net.Conn) {
++			defer conn.Close()
++			io.Copy(conn, conn)
++		},
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	srv := httptest.NewUnstartedServer(handler)
++	srv.EnableHTTP2 = true
++	srv.Config.HTTP2 = &http.HTTP2Config{MaxConcurrentStreams: 8}
++	srv.StartTLS()
++	t.Cleanup(srv.Close)
++
++	for round := 0; round < 3; round++ {
++		client := standClient(t, srv.Listener.Addr().String(), "packet-up", &ReuseConfig{MaxConnections: "1"}, nil)
++		if failed, err := sessions(client, 80, 10*time.Second, 4<<10); failed != 0 {
++			t.Fatalf("round %d: %d of 80 sessions failed: %v", round, failed, err)
++		}
++		client.Close()
 +	}
 +}

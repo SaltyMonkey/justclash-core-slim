@@ -1,0 +1,168 @@
+Stop closed HTTP/2 client connections from being retained by their health-check timer.
+
+Source: https://github.com/MetaCubeX/http/pull/2
+Pinned revision: 6a8cb5e86620ff368c58bc7ace9a5622b513098a
+
+In metacubex/http v0.2.x the connection idle timer lives on Transport.pool
+and forgetStreamIDLocked no longer touches timers, so only the read loop's
+health-check timer (SendPingTimeout) still retains closed ClientConns.
+Stop that timer when clientConnReadLoop.run returns and retain the
+connection-retention regression test adapted to runNoSynctest.
+
+diff --git a/internal/http2/transport.go b/internal/http2/transport.go
+--- a/internal/http2/transport.go
++++ b/internal/http2/transport.go
+@@ -1837,6 +1837,8 @@
+ 	readIdleTimeout := cc.readIdleTimeout
+ 	var t *time.Timer
+ 	if readIdleTimeout != 0 {
+ 		t = time.AfterFunc(readIdleTimeout, cc.healthCheck)
++		// The health check holds cc; don't let it outlive the read loop.
++		defer t.Stop()
+ 	}
+ 	for {
+ 		f, err := cc.fr.ReadFrame()
+diff --git a/h2_closed_conn_test.go b/h2_closed_conn_test.go
+new file mode 100644
+--- /dev/null
++++ b/h2_closed_conn_test.go
+@@ -0,0 +1,139 @@
++package http_test
++
++import (
++	"context"
++	"io"
++	"net"
++	"runtime"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	. "github.com/metacubex/http"
++)
++
++// trackedConn is the raw connection the transport dials. Its finalizer runs
++// once the HTTP/2 client connection that owns it is unreachable.
++type trackedConn struct {
++	net.Conn
++}
++
++// A closed HTTP/2 client connection must not stay reachable from its own
++// timers. The read loop's health-check timer (SendPingTimeout) was reset after
++// every frame but never stopped. Its callback holds the *ClientConn, and with
++// it the framer, buffers and the underlying net.Conn, until it fires.
++func TestTransportClosedHTTP2ConnNotHeldByTimers(t *testing.T) {
++	runNoSynctest(t, testTransportClosedHTTP2ConnNotHeldByTimers, []testMode{http2Mode})
++}
++
++func testTransportClosedHTTP2ConnNotHeldByTimers(t *testing.T, mode testMode) {
++	// The timers are set long enough that a connection they hold is still
++	// held when the test gives up.
++	const timerPeriod = time.Minute
++	for _, tc := range []struct {
++		name string
++		// ping sets HTTP2Config.SendPingTimeout; idle sets Transport.IdleConnTimeout.
++		ping, idle bool
++		// cutUnderStream closes the connection while a response body is still open,
++		// so the stream is forgotten after the read loop has closed the connection.
++		// Otherwise each response is read to the end and the idle connection is
++		// closed by CloseIdleConnections.
++		cutUnderStream bool
++	}{
++		{name: "no-timers/closed-idle"},
++		{name: "no-timers/cut-under-stream", cutUnderStream: true},
++		{name: "ping/closed-idle", ping: true},
++		{name: "ping/cut-under-stream", ping: true, cutUnderStream: true},
++		{name: "idle/cut-under-stream", idle: true, cutUnderStream: true},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			release := make(chan struct{})
++			cst := newClientServerTest(t, mode, HandlerFunc(func(w ResponseWriter, r *Request) {
++				w.WriteHeader(200)
++				w.(Flusher).Flush()
++				if r.URL.Path == "/stream" {
++					select {
++					case <-r.Context().Done():
++					case <-release:
++					}
++				}
++			}), optRealNet)
++			defer close(release)
++
++			var dialed, live atomic.Int64
++			var mu sync.Mutex
++			var last *trackedConn
++			tr := cst.tr
++			if tc.idle {
++				tr.IdleConnTimeout = timerPeriod
++			}
++			if tc.ping {
++				tr.HTTP2 = &HTTP2Config{SendPingTimeout: timerPeriod}
++			}
++			dial := tr.DialContext
++			if dial == nil {
++				dial = (&net.Dialer{}).DialContext
++			}
++			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
++				raw, err := dial(ctx, network, addr)
++				if err != nil {
++					return nil, err
++				}
++				c := &trackedConn{Conn: raw}
++				dialed.Add(1)
++				live.Add(1)
++				runtime.SetFinalizer(c, func(*trackedConn) { live.Add(-1) })
++				mu.Lock()
++				last = c
++				mu.Unlock()
++				return c, nil
++			}
++
++			const conns = 16
++			for i := 0; i < conns; i++ {
++				path := "/"
++				if tc.cutUnderStream {
++					path = "/stream"
++				}
++				res, err := cst.c.Get(cst.ts.URL + path)
++				if err != nil {
++					t.Fatalf("request %d: %v", i, err)
++				}
++				if tc.cutUnderStream {
++					mu.Lock()
++					c := last
++					last = nil
++					mu.Unlock()
++					if c == nil {
++						t.Fatalf("request %d: no tracked connection dialed", i)
++					}
++					_ = c.Conn.Close()
++					_, _ = io.Copy(io.Discard, res.Body)
++				} else {
++					_, _ = io.Copy(io.Discard, res.Body)
++				}
++				_ = res.Body.Close()
++				tr.CloseIdleConnections()
++			}
++			if got := dialed.Load(); got < conns {
++				t.Fatalf("tracked only %d dials, want at least %d", got, conns)
++			}
++			mu.Lock()
++			last = nil
++			mu.Unlock()
++
++			// A stopped timer keeps its callback until the runtime drops it from
++			// its heap, which it does lazily; allow a small tail.
++			const allowed = conns / 8
++			deadline := time.Now().Add(3 * time.Second)
++			for live.Load() > allowed && time.Now().Before(deadline) {
++				runtime.GC()
++				time.Sleep(20 * time.Millisecond)
++			}
++			if left := live.Load(); left > allowed {
++				t.Fatalf("%d of %d closed connections still reachable 3s after close (allowed %d)", left, conns, allowed)
++			}
++		})
++	}
++}

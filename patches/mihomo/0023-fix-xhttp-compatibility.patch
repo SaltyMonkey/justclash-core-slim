@@ -3,6 +3,8 @@ Path/query handling: https://github.com/MetaCubeX/mihomo/pull/3318
 Source commit: db520c0a35e2426b3828c9bd5a402c1140ad3c2a
 Padding, ranges and extra import: https://github.com/getmikan/Citrus/pull/9
 Padding failure report: https://github.com/MetaCubeX/mihomo/issues/3068
+Obfuscated padding defaults: https://github.com/MetaCubeX/mihomo/pull/3645
+Obfuscated padding server defaults: https://github.com/MetaCubeX/mihomo/pull/3647
 
 Split configured paths from their raw query and preserve both for every upload
 and download request, including separate download settings. Server path matching
@@ -13,14 +15,19 @@ fallbacks: padding 100-1000 bytes, stream-up server interval 20-80 seconds,
 30 buffered posts, 1000000 bytes per post and a 30 ms post interval. Reject a
 post-size range with a zero minimum. Retain zero semantics for reuse settings.
 
+In obfuscated padding mode, default omitted placement, key, header and method
+independently to Xray's values (queryInHeader, x_padding, X-Padding, repeat-x)
+on both client requests and the server handler.
+
 Import numeric or string XHTTP extra ranges consistently. Read download XMUX
 from xhttpSettings.xmux, with xhttpSettings.extra.xmux taking precedence.
 This patch covers configuration and wire-format compatibility, retaining the
 existing packet-up sending implementation and explicit reuse configuration.
 
 Tests cover all XHTTP modes, separate download queries, zero/default and invalid
-ranges, actual server acceptance of zero-configured padding, reuse zero values,
-and the complete extra-link conversion through proxy construction.
+ranges, actual server acceptance of zero-configured padding, obfuscated padding
+defaults on client and server, reuse zero values, and the complete extra-link
+conversion through proxy construction.
 
 diff --git a/transport/xhttp/client.go b/transport/xhttp/client.go
 --- a/transport/xhttp/client.go
@@ -39,7 +46,7 @@ diff --git a/transport/xhttp/client.go b/transport/xhttp/client.go
  	}
  
  	req, err := http.NewRequestWithContext(c.ctx, c.cfg.GetNormalizedUplinkHTTPMethod(), u.String(), nil)
-@@ -346,9 +347,10 @@
+@@ -346,7 +347,8 @@
  	}
  
  	requestURL := url.URL{
@@ -51,9 +58,7 @@ diff --git a/transport/xhttp/client.go b/transport/xhttp/client.go
 +		Path:     c.cfg.NormalizedPath(),
 +		RawQuery: c.cfg.NormalizedQuery(),
  	}
- 	pr, pw := io.Pipe()
- 
-@@ -443,15 +445,17 @@
+@@ -443,13 +445,15 @@
  	}
  
  	streamURL := url.URL{
@@ -75,8 +80,6 @@ diff --git a/transport/xhttp/client.go b/transport/xhttp/client.go
 +		Path:     downloadCfg.NormalizedPath(),
 +		RawQuery: downloadCfg.NormalizedQuery(),
  	}
- 	pr, pw := io.Pipe()
- 
 @@ -587,9 +591,10 @@
  	sessionID := c.generateSessionID()
  
@@ -199,6 +202,130 @@ diff --git a/transport/xhttp/xpadding.go b/transport/xhttp/xpadding.go
  	if err != nil {
  		return Range{}, fmt.Errorf("invalid x-padding-bytes: %w", err)
  	}
+@@ -213,6 +214,22 @@
+ 		req.Header = make(http.Header)
+ 	}
+ 
++	// Xray clients default each omitted field independently in obfuscated mode.
++	if c.XPaddingObfsMode {
++		if config.Placement.Placement == "" {
++			config.Placement.Placement = PlacementQueryInHeader
++		}
++		if config.Placement.Key == "" {
++			config.Placement.Key = "x_padding"
++		}
++		if config.Placement.Header == "" {
++			config.Placement.Header = "X-Padding"
++		}
++		if config.Method == "" {
++			config.Method = PaddingMethodRepeatX
++		}
++	}
++
+ 	placement := config.Placement.Placement
+ 
+ 	if placement == PlacementHeader || placement == PlacementQueryInHeader {
+diff --git a/transport/xhttp/server.go b/transport/xhttp/server.go
+--- a/transport/xhttp/server.go
++++ b/transport/xhttp/server.go
+@@ -110,6 +110,20 @@
+ }
+ 
+ func NewServerHandler(opt ServerOption) (http.Handler, error) {
++	if opt.Config.XPaddingObfsMode {
++		if opt.Config.XPaddingPlacement == "" {
++			opt.Config.XPaddingPlacement = PlacementQueryInHeader
++		}
++		if opt.Config.XPaddingKey == "" {
++			opt.Config.XPaddingKey = "x_padding"
++		}
++		if opt.Config.XPaddingHeader == "" {
++			opt.Config.XPaddingHeader = "X-Padding"
++		}
++		if opt.Config.XPaddingMethod == "" {
++			opt.Config.XPaddingMethod = string(PaddingMethodRepeatX)
++		}
++	}
+ 	xPaddingBytes, err := opt.Config.GetNormalizedXPaddingBytes()
+ 	if err != nil {
+ 		return nil, err
+diff --git a/transport/xhttp/xpadding_test.go b/transport/xhttp/xpadding_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/xhttp/xpadding_test.go
+@@ -0,0 +1,30 @@
++package xhttp
++
++import (
++	"testing"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptest"
++	"github.com/stretchr/testify/assert"
++)
++
++func TestRequestPaddingDefaults(t *testing.T) {
++	cfg := Config{XPaddingObfsMode: true, XPaddingBytes: "4-4"}
++	stream := httptest.NewRequest(http.MethodPost, "https://example.org/path", nil)
++	assert.NoError(t, cfg.FillStreamRequest(stream, ""))
++	assert.Equal(t, "https://example.org/path?x_padding=XXXX", stream.Header.Get("X-Padding"))
++
++	cfg.XPaddingHeader = "X-Custom"
++	cfg.XPaddingKey = "pad"
++	packet := httptest.NewRequest(http.MethodPost, "https://example.org/path", nil)
++	assert.NoError(t, cfg.FillPacketRequest(packet, "session", "1", []byte("data")))
++	assert.Equal(t, "https://example.org/path?pad=XXXX", packet.Header.Get("X-Custom"))
++
++	cfg.XPaddingPlacement = PlacementHeader
++	assert.NoError(t, cfg.FillStreamRequest(stream, ""))
++	assert.Equal(t, "XXXX", stream.Header.Get("X-Custom"))
++
++	cfg.XPaddingObfsMode = false
++	assert.NoError(t, cfg.FillStreamRequest(stream, ""))
++	assert.Equal(t, "https://example.org/path?x_padding=XXXX", stream.Header.Get("Referer"))
++}
+diff --git a/transport/xhttp/server_test.go b/transport/xhttp/server_test.go
+--- a/transport/xhttp/server_test.go
++++ b/transport/xhttp/server_test.go
+@@ -10,6 +10,38 @@
+ 	"github.com/stretchr/testify/assert"
+ )
+ 
++func TestServerPaddingDefaults(t *testing.T) {
++	for _, tc := range []struct {
++		name, header, key, placement, value string
++		want                                int
++	}{
++		{"defaults", "", "", "", "https://example.com/xhttp/?x_padding=XXXX", http.StatusOK},
++		{"custom key", "", "pad", "", "https://example.com/xhttp/?pad=XXXX", http.StatusOK},
++		{"explicit header", "X-Custom", "", PlacementHeader, "XXXX", http.StatusOK},
++		{"too short", "", "", "", "https://example.com/xhttp/?x_padding=X", http.StatusBadRequest},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			h, err := NewServerHandler(ServerOption{
++				Config: Config{Path: "/xhttp", Mode: "stream-one", XPaddingObfsMode: true,
++					XPaddingBytes: "4-4", XPaddingKey: tc.key, XPaddingHeader: tc.header, XPaddingPlacement: tc.placement},
++				ConnHandler: func(conn net.Conn) { _ = conn.Close() },
++			})
++			if err != nil {
++				t.Fatal(err)
++			}
++			req := httptest.NewRequest(http.MethodPost, "https://example.com/xhttp/", http.NoBody)
++			header := tc.header
++			if header == "" {
++				header = "X-Padding"
++			}
++			req.Header.Set(header, tc.value)
++			w := httptest.NewRecorder()
++			h.ServeHTTP(w, req)
++			assert.Equal(t, tc.want, w.Code)
++		})
++	}
++}
++
+ func TestServerHandlerModeRestrictions(t *testing.T) {
+ 	testCases := []struct {
+ 		name       string
 diff --git a/transport/xhttp/path_query_test.go b/transport/xhttp/path_query_test.go
 new file mode 100644
 --- /dev/null
