@@ -1,0 +1,320 @@
+Report unexpected HTTP status and preserve first HEAD delay in URLTest
+
+Backport MetaCubeX/mihomo PR #3648 and PR #3623.
+
+Keep the general connectivity measurement and mark only the tested URL
+unhealthy, returning zero delay and an error when the final status misses
+the expected range.
+
+With unified-delay enabled, keep the elapsed time of the first HEAD when
+the second HEAD fails instead of stretching the delay through the failed
+attempt up to the timeout. In getProxyDelay, return 504 only when the
+context expired and URLTest did not produce a successful delay.
+
+https://github.com/MetaCubeX/mihomo/pull/3648
+https://github.com/MetaCubeX/mihomo/pull/3623
+
+diff --git a/adapter/adapter.go b/adapter/adapter.go
+--- a/adapter/adapter.go
++++ b/adapter/adapter.go
+@@ -165,4 +165,4 @@
+ // implements C.Proxy
+ func (p *Proxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (t uint16, err error) {
+-	var satisfied bool
++	var statusCode int
+ 
+@@ -188,6 +188,9 @@
+ 		})
+ 
+-		if !satisfied {
++		if err == nil && expectedStatus != nil && !expectedStatus.Check(uint16(statusCode)) {
++			// A fast error page hardly deserves a medal in the delay test.
++			err = fmt.Errorf("unexpected HTTP status %d", statusCode)
++			t = 0
+ 			record.Delay = 0
+ 			alive = false
+ 		}
+@@ -257,22 +260,23 @@
+ 	_ = resp.Body.Close()
++	elapsed := time.Since(start)
+ 
+ 	if unifiedDelay {
+ 		second := time.Now()
+ 		var ignoredErr error
+ 		var secondResp *http.Response
+ 		secondResp, ignoredErr = client.Do(req)
+ 		if ignoredErr == nil {
+ 			resp = secondResp
+ 			_ = resp.Body.Close()
+-			start = second
++			elapsed = time.Since(second)
+ 		} else {
+ 			if strings.HasPrefix(url, "http://") {
+ 				log.Errorln("%s failed to get the second response from %s: %v", p.Name(), url, ignoredErr)
+ 				log.Warnln("It is recommended to use HTTPS for provider.health-check.url and group.url to ensure better reliability. Due to some proxy providers hijacking test addresses and not being compatible with repeated HEAD requests, using HTTP may result in failed tests.")
+ 			}
+ 		}
+ 	}
+ 
+-	satisfied = resp != nil && (expectedStatus == nil || expectedStatus.Check(uint16(resp.StatusCode)))
+-	t = uint16(time.Since(start) / time.Millisecond)
++	statusCode = resp.StatusCode
++	t = uint16(elapsed / time.Millisecond)
+ 	if t == 0 {
+diff --git a/adapter/urltest_status_test.go b/adapter/urltest_status_test.go
+new file mode 100644
+--- /dev/null
++++ b/adapter/urltest_status_test.go
+@@ -0,0 +1,161 @@
++package adapter
++
++import (
++	"bufio"
++	"context"
++	"fmt"
++	"net"
++	"net/http"
++	"testing"
++	"time"
++
++	N "github.com/metacubex/mihomo/common/net"
++	"github.com/metacubex/mihomo/common/utils"
++	C "github.com/metacubex/mihomo/constant"
++)
++
++type statusProbe struct {
++	C.ProxyAdapter
++	codes []int
++}
++
++func (p statusProbe) DialContext(context.Context, *C.Metadata) (C.Conn, error) {
++	client, peer := net.Pipe()
++	go func() {
++		defer peer.Close()
++		reader := bufio.NewReader(peer)
++		for _, code := range p.codes {
++			req, err := http.ReadRequest(reader)
++			if err != nil {
++				return
++			}
++			req.Body.Close()
++			if _, err := fmt.Fprintf(peer, "HTTP/1.1 %d %s\r\nContent-Length: 0\r\n\r\n", code, http.StatusText(code)); err != nil {
++				return
++			}
++		}
++	}()
++	return struct {
++		N.ExtendedConn
++		C.Connection
++	}{N.NewExtendedConn(client), nil}, nil
++}
++
++func TestURLTestExpectedStatus(t *testing.T) {
++	const target = "http://probe/"
++	for _, tc := range []struct {
++		name, expected string
++		codes          []int
++		mismatch       bool
++	}{
++		{"unexpected", "204", []int{200}, true},
++		{"range", "200-299", []int{204}, false},
++		{"unspecified", "", []int{403}, false},
++		{"second fails", "204", []int{204, 200}, true},
++		{"second succeeds", "204", []int{200, 204}, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			old := UnifiedDelay.Load()
++			UnifiedDelay.Store(len(tc.codes) > 1)
++			defer UnifiedDelay.Store(old)
++			expected, err := utils.NewUnsignedRanges[uint16](tc.expected)
++			if err != nil {
++				t.Fatal(err)
++			}
++			p := NewProxy(statusProbe{codes: tc.codes})
++			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++			defer cancel()
++			delay, err := p.URLTest(ctx, target, expected)
++			if tc.mismatch {
++				if err == nil || err.Error() != "unexpected HTTP status 200" || delay != 0 {
++					t.Fatalf("mismatch returned delay %d, error %v", delay, err)
++				}
++			} else if err != nil || delay == 0 {
++				t.Fatalf("expected a successful measurement, got %d, %v", delay, err)
++			}
++			if h := p.DelayHistory(); !p.alive.Load() || len(h) != 1 || h[0].Delay == 0 {
++				t.Fatal("lost the successful transport measurement")
++			}
++			if h := p.DelayHistoryForTestUrl(target); p.AliveForTestUrl(target) == tc.mismatch || len(h) != 1 || h[0].Delay != delay {
++				t.Fatal("URL health disagrees with the returned measurement")
++			}
++		})
++	}
++}
++
++type stallProbe struct {
++	C.ProxyAdapter
++	stallFirst bool
++}
++
++func (p stallProbe) Name() string { return "stall-probe" }
++
++func (p stallProbe) DialContext(ctx context.Context, _ *C.Metadata) (C.Conn, error) {
++	client, peer := net.Pipe()
++	go func() {
++		defer peer.Close()
++		reader := bufio.NewReader(peer)
++		for i := 0; ; i++ {
++			req, err := http.ReadRequest(reader)
++			if err != nil {
++				return
++			}
++			req.Body.Close()
++			if p.stallFirst || i > 0 {
++				<-ctx.Done()
++				return
++			}
++			if _, err := fmt.Fprintf(peer, "HTTP/1.1 %d %s\r\nContent-Length: 0\r\n\r\n", http.StatusNoContent, http.StatusText(http.StatusNoContent)); err != nil {
++				return
++			}
++		}
++	}()
++	return struct {
++		N.ExtendedConn
++		C.Connection
++	}{N.NewExtendedConn(client), nil}, nil
++}
++
++func TestURLTestUnifiedDelaySecondHeadTimeout(t *testing.T) {
++	prev := UnifiedDelay.Load()
++	UnifiedDelay.Store(true)
++	defer UnifiedDelay.Store(prev)
++
++	const target = "http://probe/generate_204"
++	p := NewProxy(stallProbe{})
++	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
++	defer cancel()
++
++	delay, err := p.URLTest(ctx, target, nil)
++	if err != nil {
++		t.Fatalf("expected URLTest to succeed from first HEAD, got err: %v", err)
++	}
++	if delay == 0 || delay >= 250 {
++		t.Fatalf("expected first HEAD delay (<250ms), got %dms (stretched to timeout)", delay)
++	}
++	if !p.AliveForTestUrl(target) {
++		t.Fatalf("expected proxy to be marked alive")
++	}
++	if last := p.LastDelayForTestUrl(target); last != delay {
++		t.Fatalf("expected recorded delay %dms, got %dms", delay, last)
++	}
++}
++
++func TestURLTestUnifiedDelayFirstHeadTimeout(t *testing.T) {
++	prev := UnifiedDelay.Load()
++	UnifiedDelay.Store(true)
++	defer UnifiedDelay.Store(prev)
++
++	const target = "http://probe/generate_204"
++	p := NewProxy(stallProbe{stallFirst: true})
++	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
++	defer cancel()
++
++	delay, err := p.URLTest(ctx, target, nil)
++	if err == nil {
++		t.Fatalf("expected error when first HEAD times out, got delay=%d", delay)
++	}
++	if p.AliveForTestUrl(target) {
++		t.Fatalf("expected proxy to be marked dead on first HEAD timeout")
++	}
++}
+diff --git a/hub/route/proxies.go b/hub/route/proxies.go
+--- a/hub/route/proxies.go
++++ b/hub/route/proxies.go
+@@ -130,5 +130,5 @@
+ 	delay, err := proxy.URLTest(ctx, url, expectedStatus)
+-	if ctx.Err() != nil {
++	if (err != nil || delay == 0) && ctx.Err() != nil {
+ 		render.Status(r, http.StatusGatewayTimeout)
+ 		render.JSON(w, r, ErrRequestTimeout)
+ 		return
+diff --git a/hub/route/proxies_test.go b/hub/route/proxies_test.go
+new file mode 100644
+--- /dev/null
++++ b/hub/route/proxies_test.go
+@@ -0,0 +1,76 @@
++package route
++
++import (
++	"context"
++	"encoding/json"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/common/utils"
++	C "github.com/metacubex/mihomo/constant"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/http/httptest"
++)
++
++type stubUnifiedDelayProxy struct {
++	C.Proxy
++	urlTest func(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (uint16, error)
++}
++
++func (p *stubUnifiedDelayProxy) URLTest(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (uint16, error) {
++	return p.urlTest(ctx, url, expectedStatus)
++}
++
++func TestGetProxyDelaySuccessAfterContextDeadline(t *testing.T) {
++	// Simulates unified-delay where the first HEAD succeeded quickly,
++	// then the ignored second HEAD hit the context deadline.
++	proxy := &stubUnifiedDelayProxy{
++		urlTest: func(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (uint16, error) {
++			<-ctx.Done()
++			return 7, nil
++		},
++	}
++
++	req := httptest.NewRequest(http.MethodGet, "/proxies/test/delay?url=https://example.com&timeout=50", nil)
++	req = req.WithContext(context.WithValue(req.Context(), CtxKeyProxy, C.Proxy(proxy)))
++	rec := httptest.NewRecorder()
++
++	getProxyDelay(rec, req)
++
++	if rec.Code != http.StatusOK {
++		t.Fatalf("expected status 200 when URLTest succeeded before deadline, got %d (%s)", rec.Code, rec.Body.String())
++	}
++	var resp struct {
++		Delay uint16 `json:"delay"`
++	}
++	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
++		t.Fatalf("unmarshal response: %v", err)
++	}
++	if resp.Delay != 7 {
++		t.Fatalf("expected delay 7, got %d", resp.Delay)
++	}
++}
++
++func TestGetProxyDelayTimeoutReturns504(t *testing.T) {
++	proxy := &stubUnifiedDelayProxy{
++		urlTest: func(ctx context.Context, url string, expectedStatus utils.IntRanges[uint16]) (uint16, error) {
++			select {
++			case <-ctx.Done():
++				return 0, ctx.Err()
++			case <-time.After(time.Second):
++				return 1000, nil
++			}
++		},
++	}
++
++	req := httptest.NewRequest(http.MethodGet, "/proxies/test/delay?url=https://example.com&timeout=50", nil)
++	req = req.WithContext(context.WithValue(req.Context(), CtxKeyProxy, C.Proxy(proxy)))
++	rec := httptest.NewRecorder()
++
++	getProxyDelay(rec, req)
++
++	if rec.Code != http.StatusGatewayTimeout {
++		t.Fatalf("expected status 504 on timeout failure, got %d (%s)", rec.Code, rec.Body.String())
++	}
++}

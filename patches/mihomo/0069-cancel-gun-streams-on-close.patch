@@ -1,0 +1,134 @@
+Cancel per-stream gun requests when a Conn closes or RoundTrip fails
+
+Derive each gun stream's request context from t.ctx with context.WithCancel
+and cancel it on RoundTrip error or in conn.onClose. Otherwise closing a
+Conn before response headers arrive leaves RoundTrip and the Init goroutine
+blocked until the entire Transport is closed.
+
+https://github.com/MetaCubeX/mihomo/pull/3212
+
+diff --git a/transport/gun/gun.go b/transport/gun/gun.go
+index 39bf21f143..053cd80933 100644
+--- a/transport/gun/gun.go
++++ b/transport/gun/gun.go
+@@ -358,7 +358,8 @@ func (t *Transport) Dial() (net.Conn, error) {
+ 		ProtoMinor: 0,
+ 		Header:     header,
+ 	}
+-	request = request.WithContext(t.ctx)
++	ctx, cancel := context.WithCancel(t.ctx)
++	request = request.WithContext(ctx)
+ 	initStarted := make(chan struct{})
+ 
+ 	conn := &Conn{
+@@ -367,6 +368,7 @@ func (t *Transport) Dial() (net.Conn, error) {
+ 			request = request.WithContext(httputils.NewAddrContext(addr, request.Context()))
+ 			response, err := t.transport.RoundTrip(request)
+ 			if err != nil {
++				cancel()
+ 				return nil, err
+ 			}
+ 			return response.Body, nil
+@@ -375,7 +377,10 @@ func (t *Transport) Dial() (net.Conn, error) {
+ 	}
+ 
+ 	t.count.Add(1)
+-	conn.onClose = func() { t.count.Add(-1) }
++	conn.onClose = func() {
++		cancel()
++		t.count.Add(-1)
++	}
+ 
+ 	go conn.Init()
+ 
+diff --git a/transport/gun/gun_cancel_test.go b/transport/gun/gun_cancel_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/gun/gun_cancel_test.go
+@@ -0,0 +1,86 @@
++package gun
++
++import (
++	"context"
++	"net"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/metacubex/http"
++)
++
++type oneShotListener struct {
++	once      sync.Once
++	closeOnce sync.Once
++	conn      net.Conn
++	done      chan struct{}
++}
++
++func (l *oneShotListener) Accept() (net.Conn, error) {
++	var c net.Conn
++	l.once.Do(func() { c = l.conn })
++	if c != nil {
++		return c, nil
++	}
++	<-l.done
++	return nil, net.ErrClosed
++}
++
++func (l *oneShotListener) Close() error {
++	l.closeOnce.Do(func() { close(l.done) })
++	return nil
++}
++func (l *oneShotListener) Addr() net.Addr {
++	return l.conn.LocalAddr()
++}
++
++func TestTransportStreamCancelOnConnClose(t *testing.T) {
++	client, server := net.Pipe()
++	defer client.Close()
++	defer server.Close()
++
++	reqStarted := make(chan struct{})
++	reqCanceled := make(chan struct{})
++	done := make(chan struct{})
++
++	protocols := new(http.Protocols)
++	protocols.SetUnencryptedHTTP2(true)
++	srv := &http.Server{
++		Protocols: protocols,
++		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			close(reqStarted)
++			<-r.Context().Done()
++			close(reqCanceled)
++		}),
++	}
++	go srv.Serve(&oneShotListener{conn: server, done: done})
++	defer srv.Close()
++
++	tr := NewTransport(func(context.Context, string, string) (net.Conn, error) {
++		return client, nil
++	}, nil, &Config{Host: "gun.invalid"})
++	defer tr.Close()
++
++	conn, err := tr.Dial()
++	if err != nil {
++		t.Fatalf("Dial() error = %v", err)
++	}
++	select {
++	case <-reqStarted:
++	case <-time.After(3 * time.Second):
++		t.Fatal("server never received gun request")
++	}
++
++	if err := conn.Close(); err != nil {
++		t.Fatalf("Close() error = %v", err)
++	}
++	select {
++	case <-reqCanceled:
++	case <-time.After(3 * time.Second):
++		t.Fatal("gun request context was not canceled when Conn closed")
++	}
++	if got := tr.count.Load(); got != 0 {
++		t.Fatalf("transport stream count = %d, want 0", got)
++	}
++}

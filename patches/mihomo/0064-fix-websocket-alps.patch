@@ -1,0 +1,92 @@
+Drop HTTP/2 ALPS when WebSocket forces HTTP/1.1
+
+Adapt Xray-core PR #7539 to both ALPS codepoints used by our uTLS
+profiles, including the legacy extension in chrome120. Keep the ECH
+outer ClientHello intact. ShadowTLS also uses this helper for HTTP/1.1.
+
+https://github.com/XTLS/Xray-core/pull/7539
+
+diff --git a/component/tls/utls.go b/component/tls/utls.go
+--- a/component/tls/utls.go
++++ b/component/tls/utls.go
+@@ -272,6 +272,15 @@ func BuildWebsocketHandshakeState(c *UConn, config *Config) error {
+ 		config.NextProtos = []string{"http/1.1"}
+ 		return nil
+ 	}
++	// No point negotiating HTTP/2 settings after taking HTTP/2 off the menu.
++	c.Extensions = slices.DeleteFunc(c.Extensions, func(ext utls.TLSExtension) bool {
++		switch ext.(type) {
++		case *utls.ApplicationSettingsExtension, *utls.ApplicationSettingsExtensionNew:
++			return true
++		default:
++			return false
++		}
++	})
+ 	// Iterate over extensions and check for utls.ALPNExtension
+ 	hasALPNExtension := false
+ 	for _, extension := range c.Extensions {
+diff --git a/component/tls/websocket_alps_test.go b/component/tls/websocket_alps_test.go
+new file mode 100644
+--- /dev/null
++++ b/component/tls/websocket_alps_test.go
+@@ -0,0 +1,60 @@
++package tls
++
++import (
++	"net"
++	"testing"
++
++	utls "github.com/metacubex/utls"
++	"golang.org/x/exp/slices"
++)
++
++func TestWebsocketHandshakeALPS(t *testing.T) {
++	for _, name := range []string{"chrome", "edge", "chrome120"} {
++		t.Run(name, func(t *testing.T) {
++			client, peer := net.Pipe()
++			defer client.Close()
++			defer peer.Close()
++			cfg := &Config{InsecureSkipVerify: true}
++			conn := UClient(client, cfg, fingerprints[name])
++			if err := conn.BuildHandshakeState(); err != nil {
++				t.Fatal(err)
++			}
++			checkWebsocketHello(t, conn, true)
++			if err := BuildWebsocketHandshakeState(conn, cfg); err != nil {
++				t.Fatal(err)
++			}
++			checkWebsocketHello(t, conn, false)
++		})
++	}
++}
++
++func checkWebsocketHello(t *testing.T, conn *UConn, wantH2 bool) {
++	t.Helper()
++	// FromRaw expects the TLS record header as well as the handshake.
++	raw := conn.HandshakeState.Hello.Raw
++	record := append([]byte{22, 3, 1, byte(len(raw) >> 8), byte(len(raw))}, raw...)
++	var hello utls.ClientHelloSpec
++	if err := hello.FromRaw(record); err != nil {
++		t.Fatal(err)
++	}
++	var alpn []string
++	var alps bool
++	for _, ext := range hello.Extensions {
++		switch e := ext.(type) {
++		case *utls.ALPNExtension:
++			alpn = e.AlpnProtocols
++		case *utls.ApplicationSettingsExtension, *utls.ApplicationSettingsExtensionNew:
++			alps = true
++		}
++	}
++	wantALPN := []string{"http/1.1"}
++	if wantH2 {
++		wantALPN = []string{"h2", "http/1.1"}
++	}
++	if !slices.Equal(alpn, wantALPN) {
++		t.Fatalf("ALPN = %v, want %v", alpn, wantALPN)
++	}
++	if alps != wantH2 {
++		t.Fatalf("ALPN %v, ALPS present = %t, want %t", alpn, alps, wantH2)
++	}
++}

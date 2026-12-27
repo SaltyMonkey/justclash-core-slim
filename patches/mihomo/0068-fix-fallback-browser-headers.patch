@@ -1,0 +1,117 @@
+Send browser navigation headers in REALITY and JLS fallbacks
+
+Replace bare uTLS profile labels (such as "Chrome") in REALITY and JLS
+fallback requests with full browser User-Agent and navigation headers via
+xhttp.TryDefaultHeadersWith(..., "nav"), matching Xray-core.
+Map iOS to safari and unknown labels to chrome.
+
+diff --git a/component/tls/fallback_headers_test.go b/component/tls/fallback_headers_test.go
+new file mode 100644
+index 0000000..0512fbc
+--- /dev/null
++++ b/component/tls/fallback_headers_test.go
+@@ -0,0 +1,49 @@
++package tls
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/metacubex/http"
++	"github.com/metacubex/mihomo/transport/xhttp"
++)
++
++func TestApplyFallbackBrowserHeaders(t *testing.T) {
++	tests := []struct {
++		client    string
++		wantUA    string
++		wantCH    bool
++		wantFetch string
++		wantUser  string
++	}{
++		{client: "Chrome", wantUA: xhttp.ChromeUA, wantCH: true, wantFetch: "navigate", wantUser: "?1"},
++		{client: "Edge", wantUA: xhttp.MSEdgeUA, wantCH: true, wantFetch: "navigate", wantUser: "?1"},
++		{client: "Firefox", wantUA: xhttp.FirefoxUA, wantCH: false, wantFetch: "navigate", wantUser: "?1"},
++		{client: "Safari", wantUA: xhttp.SafariUA, wantCH: false, wantFetch: "navigate", wantUser: ""},
++		{client: "iOS", wantUA: xhttp.SafariUA, wantCH: false, wantFetch: "navigate", wantUser: ""},
++		{client: "Randomized", wantUA: xhttp.ChromeUA, wantCH: true, wantFetch: "navigate", wantUser: "?1"},
++		{client: "", wantUA: xhttp.ChromeUA, wantCH: true, wantFetch: "navigate", wantUser: "?1"},
++	}
++
++	for _, tc := range tests {
++		t.Run(tc.client, func(t *testing.T) {
++			h := http.Header{}
++			ApplyFallbackBrowserHeaders(h, tc.client)
++			if got := h.Get("User-Agent"); got != tc.wantUA {
++				t.Fatalf("User-Agent = %q, want %q", got, tc.wantUA)
++			}
++			if !strings.HasPrefix(h.Get("User-Agent"), "Mozilla/5.0 ") {
++				t.Fatalf("User-Agent is not a browser UA: %q", h.Get("User-Agent"))
++			}
++			if got := len(h["Sec-CH-UA"]) > 0; got != tc.wantCH {
++				t.Fatalf("has Sec-CH-UA = %v, want %v", got, tc.wantCH)
++			}
++			if got := h.Get("Sec-Fetch-Mode"); got != tc.wantFetch {
++				t.Fatalf("Sec-Fetch-Mode = %q, want %q", got, tc.wantFetch)
++			}
++			if got := h.Get("Sec-Fetch-User"); got != tc.wantUser {
++				t.Fatalf("Sec-Fetch-User = %q, want %q", got, tc.wantUser)
++			}
++		})
++	}
++}
+diff --git a/component/tls/reality.go b/component/tls/reality.go
+index ff6a0a3..5c5f0ce 100644
+--- a/component/tls/reality.go
++++ b/component/tls/reality.go
+@@ -19,6 +19,7 @@ import (
+ 
+ 	"github.com/metacubex/mihomo/log"
+ 	"github.com/metacubex/mihomo/ntp"
++	"github.com/metacubex/mihomo/transport/xhttp"
+ 
+ 	"github.com/metacubex/http"
+ 	"github.com/metacubex/randv2"
+@@ -131,6 +132,20 @@ func GetRealityConn(ctx context.Context, conn net.Conn, fingerprint UClientHello
+ 	}
+ }
+ 
++// ApplyFallbackBrowserHeaders replaces bare uTLS client labels (e.g. "Chrome")
++// with matching browser User-Agent and navigation headers for REALITY/JLS fallbacks.
++func ApplyFallbackBrowserHeaders(header http.Header, fingerprintClient string) {
++	browser := "chrome"
++	switch strings.ToLower(fingerprintClient) {
++	case "chrome", "edge", "firefox", "safari":
++		browser = strings.ToLower(fingerprintClient)
++	case "ios":
++		browser = "safari"
++	}
++	header.Set("User-Agent", browser)
++	xhttp.TryDefaultHeadersWith(header, "nav")
++}
++
+ func realityClientFallback(uConn net.Conn, serverName string, fingerprint utls.ClientHelloID) {
+ 	defer uConn.Close()
+ 	// use h2c mode to disallow the net/http fallback to http1.1
+@@ -152,7 +167,7 @@ func realityClientFallback(uConn net.Conn, serverName string, fingerprint utls.C
+ 	if err != nil {
+ 		return
+ 	}
+-	request.Header.Set("User-Agent", fingerprint.Client)
++	ApplyFallbackBrowserHeaders(request.Header, fingerprint.Client)
+ 	request.AddCookie(&http.Cookie{Name: "padding", Value: strings.Repeat("0", randv2.IntN(32)+30)})
+ 	response, err := client.Do(request)
+ 	if err != nil {
+diff --git a/transport/jls/utls.go b/transport/jls/utls.go
+index 68680fd..9c9fb1d 100644
+--- a/transport/jls/utls.go
++++ b/transport/jls/utls.go
+@@ -139,7 +139,7 @@ func jlsClientHTTPFallback(ctx context.Context, uConn net.Conn, serverName strin
+ 	if err != nil {
+ 		return
+ 	}
+-	request.Header.Set("User-Agent", fingerprint.Client)
++	tlsC.ApplyFallbackBrowserHeaders(request.Header, fingerprint.Client)
+ 	request.AddCookie(&http.Cookie{Name: "padding", Value: strings.Repeat("0", randv2.IntN(32)+30)})
+ 	response, err := client.Do(request)
+ 	if err != nil {

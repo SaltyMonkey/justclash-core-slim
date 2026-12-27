@@ -1,0 +1,108 @@
+Disable adaptive TLS record sizing for uTLS clients
+
+Follow Xray-core PR #7661 for application data. Route the REALITY and
+JLS uTLS clients through the same constructor as the other fingerprints.
+Keep plain Client, Server and the library defaults unchanged. This does
+not change handshake timeouts or close_notify handling.
+
+https://github.com/XTLS/Xray-core/pull/7661
+
+diff --git a/component/tls/utls.go b/component/tls/utls.go
+--- a/component/tls/utls.go
++++ b/component/tls/utls.go
+@@ -30,3 +30,9 @@
+ func UClient(c net.Conn, config *utls.Config, fingerprint UClientHelloID) *UConn {
++	// Keep the per-connection config shared with the WebSocket ECH path.
++	if config == nil {
++		config = &utls.Config{}
++	}
++	// No need for a running start to send a full-sized TLS record.
++	config.DynamicRecordSizingDisabled = true
+ 	return utls.UClient(c, config, fingerprint)
+ }
+diff --git a/component/tls/reality.go b/component/tls/reality.go
+--- a/component/tls/reality.go
++++ b/component/tls/reality.go
+@@ -51,4 +51,4 @@
+-		uConn := utls.UClient(conn, uConfig, fingerprint)
++		uConn := UClient(conn, uConfig, fingerprint)
+ 		verifier.UConn = uConn
+ 		err := uConn.BuildHandshakeState()
+ 		if err != nil {
+diff --git a/transport/jls/utls.go b/transport/jls/utls.go
+--- a/transport/jls/utls.go
++++ b/transport/jls/utls.go
+@@ -52,6 +52,6 @@
+ 	// Resumption would require recalculating PSK binders after replacing the
+ 	// ClientHello random. uTLS does not expose a hook for that operation, so this
+ 	// client deliberately disables session tickets and 0-RTT.
+-	uConn := utls.UClient(conn, &utls.Config{
++	uConn := tlsC.UClient(conn, &utls.Config{
+ 		ServerName: config.ServerName,
+ 		NextProtos: append([]string(nil), alpn...),
+diff --git a/component/tls/record_sizing_test.go b/component/tls/record_sizing_test.go
+new file mode 100644
+--- /dev/null
++++ b/component/tls/record_sizing_test.go
+@@ -0,0 +1,61 @@
++package tls
++
++import (
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"math/big"
++	"net"
++	"testing"
++	"time"
++)
++
++func TestUClientFirstApplicationRecord(t *testing.T) {
++	signer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	template := &x509.Certificate{SerialNumber: big.NewInt(1)}
++	der, err := x509.CreateCertificate(rand.Reader, template, template, signer.Public(), signer)
++	if err != nil {
++		t.Fatal(err)
++	}
++	left, right := net.Pipe()
++	defer left.Close()
++	defer right.Close()
++	deadline := time.Now().Add(5 * time.Second)
++	left.SetDeadline(deadline)
++	right.SetDeadline(deadline)
++
++	server := tls.Server(right, &tls.Config{
++		MinVersion:             tls.VersionTLS13,
++		SessionTicketsDisabled: true,
++		Certificates:           []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: signer}},
++	})
++	client := UClient(left, &Config{InsecureSkipVerify: true}, fingerprints["chrome"])
++
++	// An 8 KiB write fits in one record without the adaptive warm-up.
++	const size = 8 << 10
++	done := make(chan error, 1)
++	go func() {
++		_, err := client.Write(make([]byte, size))
++		if err != nil {
++			left.Close()
++		}
++		done <- err
++	}()
++
++	// Go TLS returns plaintext from one application record per Read.
++	n, err := server.Read(make([]byte, size))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if n != size {
++		t.Fatalf("first application record carried %d bytes, want %d", n, size)
++	}
++	if err := <-done; err != nil {
++		t.Fatal(err)
++	}
++}
