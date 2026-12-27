@@ -1,0 +1,178 @@
+Serialize HTTP/2 stream slot checks and HEADERS writes against SETTINGS ACK.
+
+In metacubex/http v0.2.x (internal/http2/transport.go), writeRequest checked
+maxConcurrentStreams and assigned cs.ID under cc.mu, then released cc.mu before
+acquiring cc.wmu in encodeAndWriteHeaders. On a fresh connection whose initial
+SETTINGS frame lowers SETTINGS_MAX_CONCURRENT_STREAMS below the pre-SETTINGS
+default (100), clientConnReadLoop.processSettings could acquire cc.wmu in that
+window, lower maxConcurrentStreams, and flush SETTINGS ACK before HEADERS went
+on the wire. The server then saw sc.unackedSettings == 0 and rejected the
+excess stream with non-retryable PROTOCOL_ERROR (draining the connection)
+instead of retryable REFUSED_STREAM.
+
+Hold cc.wmu across awaitOpenSlotForStreamLocked, addStreamLocked, and
+encodeAndWriteHeadersLocked using the existing lock order (reqHeaderMu -> wmu ->
+mu), releasing cc.wmu while waiting on cc.cond.Wait() in strict mode. Invoke
+maybeCallStateHook and streamf after releasing cc.wmu.
+
+diff --git a/internal/http2/transport.go b/internal/http2/transport.go
+--- a/internal/http2/transport.go
++++ b/internal/http2/transport.go
+@@ -1013,24 +1013,34 @@ func (cs *clientStream) writeRequest(req *ClientRequest, streamf func(*clientStr
+ 		return ctx.Err()
+ 	}
+ 
+-	cc.mu.Lock()
+-	if err := cc.awaitOpenSlotForStreamLocked(cs); err != nil {
++	// Hold cc.wmu across stream-slot check, stream ID allocation, and writing
++	// HEADERS so processSettings cannot lower maxConcurrentStreams and flush
++	// SETTINGS ACK between addStreamLocked and cc.writeHeaders.
++	// Lock order matches processSettings: reqHeaderMu -> wmu -> mu.
++	var isConnClose bool
++	for {
++		cc.wmu.Lock()
++		cc.mu.Lock()
++		err := cc.awaitOpenSlotForStreamLocked(cs)
++		if err == errWaitForStreamSlot {
++			cc.wmu.Unlock()
++			cc.cond.Wait()
++			cc.mu.Unlock()
++			continue
++		}
++		if err != nil {
++			cc.mu.Unlock()
++			cc.wmu.Unlock()
++			<-cc.reqHeaderMu
++			return err
++		}
++		cc.addStreamLocked(cs) // assigns stream ID
++		isConnClose = isConnectionCloseRequest(req)
++		if isConnClose {
++			cc.setDrainingLocked()
++		}
+ 		cc.mu.Unlock()
+-		<-cc.reqHeaderMu
+-		return err
+-	}
+-	cc.addStreamLocked(cs) // assigns stream ID
+-	isConnClose := isConnectionCloseRequest(req)
+-	if isConnClose {
+-		cc.setDrainingLocked()
+-	}
+-	cc.mu.Unlock()
+-	if isConnClose {
+-		cc.maybeCallStateHook()
+-	}
+-
+-	if streamf != nil {
+-		streamf(cs)
++		break
+ 	}
+ 
+ 	continueTimeout := cc.t.expectContinueTimeout()
+@@ -1046,8 +1056,15 @@ func (cs *clientStream) writeRequest(req *ClientRequest, streamf func(*clientStr
+ 	// RoundTrip to return successfully. Since the RoundTrip contract permits
+ 	// the caller to "mutate or reuse" the Request after closing the Response's Body,
+ 	// we must take care when referencing the Request from here on.
+-	err = cs.encodeAndWriteHeaders(req)
++	err = cs.encodeAndWriteHeadersLocked(req)
++	cc.wmu.Unlock()
+ 	<-cc.reqHeaderMu
++	if isConnClose {
++		cc.maybeCallStateHook()
++	}
++	if streamf != nil {
++		streamf(cs)
++	}
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -1139,13 +1156,11 @@ func (cs *clientStream) writeRequest(req *ClientRequest, streamf func(*clientStr
+ 	}
+ }
+ 
+-func (cs *clientStream) encodeAndWriteHeaders(req *ClientRequest) error {
++// requires cc.wmu be held.
++func (cs *clientStream) encodeAndWriteHeadersLocked(req *ClientRequest) error {
+ 	cc := cs.cc
+ 	ctx := cs.ctx
+ 
+-	cc.wmu.Lock()
+-	defer cc.wmu.Unlock()
+-
+ 	// If the request was canceled while waiting for cc.mu, just quit.
+ 	select {
+ 	case <-cs.abort:
+@@ -1343,40 +1358,42 @@ func (cc *ClientConn) goAwayErrorLocked(streamID uint32) error {
+ 	return errClientConnGotGoAway
+ }
+ 
+-// awaitOpenSlotForStreamLocked waits until len(streams) < maxConcurrentStreams.
++var errWaitForStreamSlot = errors.New("http2: wait for open stream slot")
++
++// awaitOpenSlotForStreamLocked reports whether a new stream slot is available.
++// If it returns errWaitForStreamSlot, the caller must release cc.wmu before
++// calling cc.cond.Wait() with cc.mu held.
+ // Must hold cc.mu.
+ func (cc *ClientConn) awaitOpenSlotForStreamLocked(cs *clientStream) error {
+-	for {
+-		select {
+-		case <-cs.abort:
+-			return cs.abortErr
+-		default:
+-		}
+-		if err := cc.goAwayErrorLocked(cc.nextStreamID); err != nil {
+-			return err
+-		}
+-		if cc.closed && cc.nextStreamID == 1 {
+-			// No requests have been sent to this connection, but it's closed.
+-			// Return a fatal error which aborts the retry loop.
+-			return errClientConnNotEstablished
+-		}
+-		if !cc.isUsableLocked() {
+-			return errClientConnUnusable
+-		}
+-		if len(cc.streams)+cc.pendingResets < int(cc.maxConcurrentStreams) {
+-			return nil
+-		}
+-		if !cc.strictMaxConcurrentStreams {
+-			if cc.maxConcurrentStreams == 0 {
+-				// If the server has set MAX_CONCURRENT_STREAMS to 0,
+-				// return an error with backoff (since it's asking us
+-				// to enhance our calm).
+-				return errClientConnZeroStreams
+-			}
+-			return errClientConnUnusable
++	select {
++	case <-cs.abort:
++		return cs.abortErr
++	default:
++	}
++	if err := cc.goAwayErrorLocked(cc.nextStreamID); err != nil {
++		return err
++	}
++	if cc.closed && cc.nextStreamID == 1 {
++		// No requests have been sent to this connection, but it's closed.
++		// Return a fatal error which aborts the retry loop.
++		return errClientConnNotEstablished
++	}
++	if !cc.isUsableLocked() {
++		return errClientConnUnusable
++	}
++	if len(cc.streams)+cc.pendingResets < int(cc.maxConcurrentStreams) {
++		return nil
++	}
++	if !cc.strictMaxConcurrentStreams {
++		if cc.maxConcurrentStreams == 0 {
++			// If the server has set MAX_CONCURRENT_STREAMS to 0,
++			// return an error with backoff (since it's asking us
++			// to enhance our calm).
++			return errClientConnZeroStreams
+ 		}
+-		cc.cond.Wait()
++		return errClientConnUnusable
+ 	}
++	return errWaitForStreamSlot
+ }
+ 
+ // requires cc.wmu be held
