@@ -1,0 +1,3059 @@
+Support Xray JSON subscriptions in proxy providers
+
+Parse single-object and array Xray JSON configurations (including base64
+and UTF-8 BOM) directly into mihomo proxy maps before YAML unmarshaling
+in NewProxiesParser, while keeping Clash YAML, Clash JSON (proxies),
+sing-box JSON, and share-link subscriptions unchanged.
+
+Select active server outbounds (skipping service protocols, ignoring
+non-server routing targets such as direct/block when checking for
+routing rules, and omitting pure relay-only outbounds), prefer root
+remarks for main entries, deduplicate equivalent variants, reject
+all-placeholder lists (0.0.0.0 and 3x-ui 127.0.0.1:1080 SOCKS status
+nodes), split comma-separated ALPN strings, fall back to ws/httpupgrade
+Host header for TLS SNI, and skip unsupported/invalid outbounds without
+logging credentials. Default omitted TLS/REALITY fingerprints to
+"random" and enable REALITY X25519MLKEM768 support. Client-only
+finalmask entries (TCP fragment/filter, UDP filter) log a warning and
+are not applied; server-side or unknown masks remain skipped.
+
+Also fix XHTTP downloadSettings handling in parseXHTTPExtra:
+- block parent REALITY inheritance via {"public-key":""} when security is
+  explicitly "tls" or "none" (avoiding structure decoder unset-field errors)
+- preserve explicit allowInsecure: false
+- read realitySettings serverName/fingerprint/password and splithttpSettings
+- support seqIDPlacement/seqIDKey, uplinkHttpMethod, and
+  max-receive-buffer-per-stream (including explicit 0)
+- validate finalmask, mldsa65Verify, gRPC multiMode, TLS pins/names/ECH,
+  and control characters in strict Xray JSON mode
+
+diff --git a/adapter/provider/provider.go b/adapter/provider/provider.go
+index 94d4010..1dbb77f 100644
+--- a/adapter/provider/provider.go
++++ b/adapter/provider/provider.go
+@@ -395,7 +395,12 @@ func NewProxiesParser(pdName string, tunnel C.Tunnel, filter string, excludeFilt
+ 			return nil, fmt.Errorf("decrypt config error: %w", err)
+ 		}
+ 
+-		if err := yaml.Unmarshal(buf, schema); err != nil {
++		if proxies, matched, err := convert.ConvertsXrayJSON(buf); matched {
++			if err != nil {
++				return nil, err
++			}
++			schema.Proxies = proxies
++		} else if err := yaml.Unmarshal(buf, schema); err != nil {
+ 			proxies, err1 := convert.ConvertsV2Ray(buf)
+ 			if err1 != nil {
+ 				return nil, fmt.Errorf("%w, %w", err, err1)
+diff --git a/adapter/provider/xray_json_test.go b/adapter/provider/xray_json_test.go
+new file mode 100644
+index 0000000..515b829
+--- /dev/null
++++ b/adapter/provider/xray_json_test.go
+@@ -0,0 +1,89 @@
++package provider
++
++import (
++	"testing"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func TestProviderParsesXrayJSONObjectAndArray(t *testing.T) {
++	objectJSON := `{
++		"remarks": "Single Xray",
++		"outbounds": [
++			{
++				"tag": "proxy",
++				"protocol": "vless",
++				"settings": {"address": "one.example.com", "port": 443, "id": "88888888-4444-4444-4444-121212121212"},
++				"streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "one.example.com"}}
++			},
++			{"tag": "direct", "protocol": "freedom"}
++		]
++	}`
++
++	parser, err := NewProxiesParser("xray-obj", nil, "", "", "", "relay-parent", overrideSchema{}, "")
++	require.NoError(t, err)
++	proxies, err := parser([]byte(objectJSON))
++	require.NoError(t, err)
++	require.Len(t, proxies, 1)
++	defer proxies[0].Close()
++	assert.Equal(t, "Single Xray", proxies[0].Name())
++	assert.Equal(t, "relay-parent", proxies[0].ProxyInfo().DialerProxy)
++
++	arrayJSON := `[
++		{
++			"remarks": "Keep",
++			"outbounds": [{
++				"tag": "proxy",
++				"protocol": "vless",
++				"settings": {"address": "keep.example.com", "port": 443, "id": "88888888-4444-4444-4444-121212121212"}
++			}]
++		},
++		{
++			"remarks": "SkipUnsupported",
++			"outbounds": [{
++				"tag": "proxy",
++				"protocol": "vless",
++				"settings": {"address": "bad.example.com", "port": 443, "id": "88888888-4444-4444-4444-121212121212"},
++				"streamSettings": {"network": "grpc", "grpcSettings": {"multiMode": true}}
++			}]
++		},
++		{
++			"remarks": "DropByFilter",
++			"outbounds": [{
++				"tag": "proxy",
++				"protocol": "trojan",
++				"settings": {"servers": [{"address": "drop.example.com", "port": 443, "password": "secret"}]}
++			}]
++		}
++	]`
++
++	filteredParser, err := NewProxiesParser("xray-arr", nil, "Keep", "", "trojan", "", overrideSchema{}, "")
++	require.NoError(t, err)
++	proxies, err = filteredParser([]byte(arrayJSON))
++	require.NoError(t, err)
++	require.Len(t, proxies, 1)
++	defer proxies[0].Close()
++	assert.Equal(t, "Keep", proxies[0].Name())
++}
++
++func TestProviderStillParsesClashJSON(t *testing.T) {
++	clashJSON := `{"proxies":[{"name":"clash-direct","type":"direct"}]}`
++	parser, err := NewProxiesParser("clash-json", nil, "", "", "", "", overrideSchema{}, "")
++	require.NoError(t, err)
++	proxies, err := parser([]byte(clashJSON))
++	require.NoError(t, err)
++	require.Len(t, proxies, 1)
++	defer proxies[0].Close()
++	assert.Equal(t, "clash-direct", proxies[0].Name())
++}
++
++func TestProviderRejectsXrayJSONPlaceholder(t *testing.T) {
++	placeholder := `{"remarks":"Expired","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"address":"0.0.0.0","port":443,"id":"88888888-4444-4444-4444-121212121212"}}]}`
++	parser, err := NewProxiesParser("xray-expired", nil, "", "", "", "", overrideSchema{}, "")
++	require.NoError(t, err)
++	proxies, err := parser([]byte(placeholder))
++	assert.Nil(t, proxies)
++	require.Error(t, err)
++	assert.Contains(t, err.Error(), "placeholder")
++}
+diff --git a/common/convert/v.go b/common/convert/v.go
+index dd134f1..94efc19 100644
+--- a/common/convert/v.go
++++ b/common/convert/v.go
+@@ -1,12 +1,17 @@
+ package convert
+ 
+ import (
++	"encoding/base64"
++	"encoding/hex"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+ 	"net/url"
+ 	"strconv"
+ 	"strings"
++	"unicode"
++
++	"github.com/metacubex/mihomo/log"
+ )
+ 
+ // normalizeShareNetwork maps Xray's raw transport name to mihomo's tcp network.
+@@ -171,7 +176,8 @@ func handleVShareLink(names map[string]int, url *url.URL, scheme string, proxy m
+ 		if extra := query.Get("extra"); extra != "" {
+ 			var extraMap map[string]any
+ 			if err := json.Unmarshal([]byte(extra), &extraMap); err == nil {
+-				parseXHTTPExtra(extraMap, xhttpOpts)
++				_, parentReality := proxy["reality-opts"]
++				_ = parseXHTTPExtraWithOptions(extraMap, xhttpOpts, parentReality, false)
+ 			}
+ 		}
+ 
+@@ -191,33 +197,231 @@ func xhttpRange(v any) (string, bool) {
+ 			return val, true
+ 		}
+ 	case float64:
+-		return strconv.FormatInt(int64(val), 10), true
++		return strconv.FormatFloat(val, 'f', -1, 64), true
+ 	}
+ 	return "", false
+ }
+ 
++func hasControlChars(s string) bool {
++	return strings.IndexFunc(s, unicode.IsControl) >= 0
++}
++
++func checkNoControlChars(values ...string) error {
++	for _, v := range values {
++		if hasControlChars(v) {
++			return errors.New("control characters are not allowed")
++		}
++	}
++	return nil
++}
++
++func checkHeaderMapControlChars(headers map[string]any) error {
++	for k, v := range headers {
++		if hasControlChars(k) {
++			return errors.New("control characters are not allowed in headers")
++		}
++		switch val := v.(type) {
++		case string:
++			if hasControlChars(val) {
++				return errors.New("control characters are not allowed in headers")
++			}
++		case []any:
++			for _, item := range val {
++				if s, ok := item.(string); ok && hasControlChars(s) {
++					return errors.New("control characters are not allowed in headers")
++				}
++			}
++		}
++	}
++	return nil
++}
++
++func isSHA256Hex(s string) bool {
++	cleaned := strings.ReplaceAll(s, ":", "")
++	if len(cleaned) != 64 {
++		return false
++	}
++	_, err := hex.DecodeString(cleaned)
++	return err == nil
++}
++
++func classifyFinalMask(raw any) (clientOnly bool, err error) {
++	if raw == nil {
++		return false, nil
++	}
++	mask, ok := raw.(map[string]any)
++	if !ok {
++		return false, errors.New("finalmask is unsupported")
++	}
++	for k, value := range mask {
++		if value == nil {
++			continue
++		}
++		list, ok := value.([]any)
++		if !ok {
++			return false, errors.New("finalmask is unsupported")
++		}
++		if len(list) == 0 && (strings.EqualFold(k, "tcp") || strings.EqualFold(k, "udp")) {
++			continue
++		}
++		switch {
++		case strings.EqualFold(k, "tcp"):
++			for _, item := range list {
++				entry, ok := item.(map[string]any)
++				if !ok {
++					return false, errors.New("finalmask is unsupported")
++				}
++				switch strings.ToLower(strings.TrimSpace(strField(entry, "type"))) {
++				case "fragment", "filter":
++					clientOnly = true
++				default:
++					return false, errors.New("finalmask is unsupported")
++				}
++			}
++		case strings.EqualFold(k, "udp"):
++			for _, item := range list {
++				entry, ok := item.(map[string]any)
++				if !ok {
++					return false, errors.New("finalmask is unsupported")
++				}
++				switch strings.ToLower(strings.TrimSpace(strField(entry, "type"))) {
++				case "filter":
++					clientOnly = true
++				default:
++					return false, errors.New("finalmask is unsupported")
++				}
++			}
++		default:
++			return false, errors.New("finalmask is unsupported")
++		}
++	}
++	return clientOnly, nil
++}
++
++func validateSingleCertName(raw any) (string, error) {
++	name, ok := raw.(string)
++	if !ok || strings.ContainsRune(name, ',') || hasControlChars(name) {
++		return "", errors.New("verifyPeerCertByName expects a single name")
++	}
++	return strings.TrimSpace(name), nil
++}
++
++func validateSingleSHA256Pin(raw any) (string, error) {
++	pin, ok := raw.(string)
++	if !ok {
++		return "", errors.New("pinnedPeerCertSha256 expects a single SHA-256 fingerprint")
++	}
++	pin = strings.TrimSpace(pin)
++	if pin != "" && !isSHA256Hex(pin) {
++		return "", errors.New("pinnedPeerCertSha256 expects a single SHA-256 fingerprint")
++	}
++	return pin, nil
++}
++
++func validateECHConfigList(raw any) (string, error) {
++	config, ok := raw.(string)
++	if !ok || hasControlChars(config) {
++		return "", errors.New("echConfigList expects a base64 string")
++	}
++	if config == "" {
++		return "", nil
++	}
++	if _, err := base64.StdEncoding.DecodeString(config); err != nil {
++		return "", errors.New("invalid echConfigList encoding")
++	}
++	return config, nil
++}
++
++func xhttpReceiveBuffer(objs ...map[string]any) (int, bool) {
++	for _, o := range objs {
++		if o == nil {
++			continue
++		}
++		sources := []map[string]any{o}
++		if h2, ok := o["h2Params"].(map[string]any); ok {
++			sources = []map[string]any{h2, o}
++		}
++		for _, src := range sources {
++			for _, key := range []string{"maxReceiveBufferPerStream", "MaxReceiveBufferPerStream", "max-receive-buffer-per-stream"} {
++				raw, exists := src[key]
++				if !exists || raw == nil {
++					continue
++				}
++				var n float64
++				var ok bool
++				switch v := raw.(type) {
++				case float64:
++					n, ok = v, true
++				case string:
++					if parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil {
++						n, ok = parsed, true
++					}
++				}
++				if i := int64(n); ok && float64(i) == n && i >= 0 && i <= 2147483647 {
++					return int(i), true
++				}
++			}
++		}
++	}
++	return 0, false
++}
++
+ // parseXHTTPExtra maps xray-core extra JSON fields to mihomo xhttp-opts fields.
+ func parseXHTTPExtra(extra map[string]any, opts map[string]any) {
+-	// xmuxToReuse converts an xmux map to mihomo reuse-settings.
++	_ = parseXHTTPExtraWithOptions(extra, opts, false, false)
++}
++
++func parseXHTTPExtraChecked(extra map[string]any, opts map[string]any, parentReality bool) error {
++	return parseXHTTPExtraWithOptions(extra, opts, parentReality, true)
++}
++
++func parseXHTTPExtraWithOptions(extra map[string]any, opts map[string]any, parentReality bool, strict bool) error {
++	// xmuxToReuse converts an xmux/reuse-settings map to mihomo reuse-settings.
+ 	xmuxToReuse := func(xmux map[string]any) map[string]any {
+ 		reuse := make(map[string]any)
+-		set := func(src, dst string) {
+-			if v, ok := xhttpRange(xmux[src]); ok {
+-				reuse[dst] = v
++		set := func(dst string, keys ...string) {
++			for _, src := range keys {
++				if v, ok := xhttpRange(xmux[src]); ok {
++					reuse[dst] = v
++					return
++				}
+ 			}
+ 		}
+-		set("maxConnections", "max-connections")
+-		set("maxConcurrency", "max-concurrency")
+-		set("cMaxReuseTimes", "c-max-reuse-times")
+-		set("hMaxRequestTimes", "h-max-request-times")
+-		set("hMaxReusableSecs", "h-max-reusable-secs")
+-		if v, ok := xmux["hKeepAlivePeriod"].(float64); ok {
+-			reuse["h-keep-alive-period"] = int(v)
++		set("max-connections", "maxConnections", "max-connections")
++		set("max-concurrency", "maxConcurrency", "max-concurrency")
++		set("c-max-reuse-times", "cMaxReuseTimes", "c-max-reuse-times")
++		set("h-max-request-times", "hMaxRequestTimes", "h-max-request-times")
++		set("h-max-reusable-secs", "hMaxReusableSecs", "h-max-reusable-secs")
++		for _, k := range []string{"hKeepAlivePeriod", "h-keep-alive-period"} {
++			if v, ok := xmux[k].(float64); ok {
++				reuse["h-keep-alive-period"] = int(v)
++				break
++			} else if s, ok := xmux[k].(string); ok {
++				if n, err := strconv.Atoi(strings.TrimSpace(s)); err == nil {
++					reuse["h-keep-alive-period"] = n
++					break
++				}
++			}
+ 		}
+ 		return reuse
+ 	}
++	firstReuse := func(candidates ...any) map[string]any {
++		for _, cand := range candidates {
++			if m, ok := cand.(map[string]any); ok && len(m) > 0 {
++				if reuse := xmuxToReuse(m); len(reuse) > 0 {
++					return reuse
++				}
++			}
++		}
++		return nil
++	}
+ 
+ 	if headers, ok := extra["headers"].(map[string]any); ok && len(headers) > 0 {
++		if strict {
++			if err := checkHeaderMapControlChars(headers); err != nil {
++				return err
++			}
++		}
+ 		opts["headers"] = headers
+ 	}
+ 
+@@ -251,6 +455,8 @@ func parseXHTTPExtra(extra map[string]any, opts map[string]any) {
+ 
+ 	if v, ok := extra["uplinkHTTPMethod"].(string); ok && v != "" {
+ 		opts["uplink-http-method"] = v
++	} else if v, ok := extra["uplinkHttpMethod"].(string); ok && v != "" {
++		opts["uplink-http-method"] = v
+ 	}
+ 
+ 	if v, ok := extra["sessionIDPlacement"].(string); ok && v != "" {
+@@ -273,11 +479,15 @@ func parseXHTTPExtra(extra map[string]any, opts map[string]any) {
+ 		opts["session-length"] = v
+ 	}
+ 
+-	if v, ok := extra["seqPlacement"].(string); ok && v != "" {
++	if v, ok := extra["seqIDPlacement"].(string); ok && v != "" {
++		opts["seq-placement"] = v
++	} else if v, ok := extra["seqPlacement"].(string); ok && v != "" {
+ 		opts["seq-placement"] = v
+ 	}
+ 
+-	if v, ok := extra["seqKey"].(string); ok && v != "" {
++	if v, ok := extra["seqIDKey"].(string); ok && v != "" {
++		opts["seq-key"] = v
++	} else if v, ok := extra["seqKey"].(string); ok && v != "" {
+ 		opts["seq-key"] = v
+ 	}
+ 
+@@ -301,95 +511,266 @@ func parseXHTTPExtra(extra map[string]any, opts map[string]any) {
+ 		opts["sc-min-posts-interval-ms"] = v
+ 	}
+ 
++	if bufSize, ok := xhttpReceiveBuffer(extra); ok {
++		opts["max-receive-buffer-per-stream"] = bufSize
++	}
++
+ 	// xmux in root extra → reuse-settings
+-	if xmuxAny, ok := extra["xmux"].(map[string]any); ok && len(xmuxAny) > 0 {
+-		if reuse := xmuxToReuse(xmuxAny); len(reuse) > 0 {
+-			opts["reuse-settings"] = reuse
+-		}
++	if reuse := firstReuse(extra["xmux"], extra["reuse-settings"], extra["reuseSettings"]); reuse != nil {
++		opts["reuse-settings"] = reuse
+ 	}
+ 
+-	if dsAny, ok := extra["downloadSettings"].(map[string]any); ok {
++	if rawDS, exists := extra["downloadSettings"]; exists && rawDS != nil {
++		dsAny, ok := rawDS.(map[string]any)
++		if !ok {
++			if strict {
++				return errors.New("downloadSettings must be an object")
++			}
++			return nil
++		}
++		if netRaw, hasNet := dsAny["network"]; hasNet && netRaw != nil {
++			if netStr, ok := netRaw.(string); !ok {
++				if strict {
++					return errors.New("downloadSettings: unsupported transport")
++				}
++				return nil
++			} else {
++				netStr = strings.ToLower(strings.TrimSpace(netStr))
++				if netStr != "" && netStr != "xhttp" && netStr != "splithttp" {
++					if strict {
++						return errors.New("downloadSettings: unsupported transport")
++					}
++					return nil
++				}
++			}
++		}
++		if strict {
++			clientOnly, err := classifyFinalMask(dsAny["finalmask"])
++			if err != nil {
++				return fmt.Errorf("downloadSettings: %w", err)
++			}
++			if clientOnly {
++				log.Warnln("[Xray JSON] downloadSettings uses finalmask (fragment/filter) which is not applied; connecting directly")
++			}
++		}
++
+ 		ds := make(map[string]any)
+ 
+ 		if addr, ok := dsAny["address"].(string); ok && addr != "" {
++			if strict {
++				if err := checkNoControlChars(addr); err != nil {
++					return fmt.Errorf("downloadSettings: %w", err)
++				}
++			}
+ 			ds["server"] = addr
+ 		}
+ 
+-		if port, ok := dsAny["port"].(float64); ok {
+-			ds["port"] = int(port)
++		if rawPort, exists := dsAny["port"]; exists && rawPort != nil {
++			if port, err := parseXrayPort(rawPort); err == nil {
++				ds["port"] = port
++			} else if strict {
++				return fmt.Errorf("downloadSettings: %w", err)
++			}
+ 		}
+ 
+ 		sec := ""
+-		if s, ok := dsAny["security"].(string); ok {
+-			sec = strings.ToLower(s)
++		if rawSec, hasSec := dsAny["security"]; hasSec && rawSec != nil {
++			s, ok := rawSec.(string)
++			if !ok {
++				if strict {
++					return errors.New("downloadSettings: unsupported security mode")
++				}
++				return nil
++			}
++			sec = strings.ToLower(strings.TrimSpace(s))
++		}
++		if strict && sec != "" && sec != "none" && sec != "tls" && sec != "reality" {
++			return errors.New("downloadSettings: unsupported security mode")
+ 		}
+ 
+-		if sec == "tls" || sec == "reality" {
++		realityAny, _ := dsAny["realitySettings"].(map[string]any)
++		if strict && realityAny != nil {
++			if pqv, _ := realityAny["mldsa65Verify"].(string); pqv != "" {
++				return errors.New("downloadSettings: REALITY ML-DSA-65 verification is unsupported")
++			}
++		}
++
++		if sec == "none" {
++			ds["tls"] = false
++			if parentReality {
++				// Prevent inheriting parent's REALITY config in adapter/outbound/vless.go.
++				// Include empty "public-key" because RealityOptions marks it required in structure decoding.
++				ds["reality-opts"] = map[string]any{"public-key": ""}
++			}
++		} else if sec == "tls" || sec == "reality" {
+ 			ds["tls"] = true
++			if parentReality && sec != "reality" {
++				ds["reality-opts"] = map[string]any{"public-key": ""}
++			}
++		}
+ 
+-			if tlsAny, ok := dsAny["tlsSettings"].(map[string]any); ok {
+-				if sn, ok := tlsAny["serverName"].(string); ok && sn != "" {
+-					ds["servername"] = sn
++		var tlsAny map[string]any
++		if sec != "none" {
++			tlsAny, _ = dsAny["tlsSettings"].(map[string]any)
++		}
++		if tlsAny != nil {
++			if sn, ok := tlsAny["serverName"].(string); ok && sn != "" {
++				if strict {
++					if err := checkNoControlChars(sn); err != nil {
++						return fmt.Errorf("downloadSettings: %w", err)
++					}
+ 				}
+-				if fp, ok := tlsAny["fingerprint"].(string); ok && fp != "" {
+-					ds["client-fingerprint"] = fp
++				ds["servername"] = sn
++			}
++			if fp, ok := tlsAny["fingerprint"].(string); ok && fp != "" {
++				if strict {
++					if err := checkNoControlChars(fp); err != nil {
++						return fmt.Errorf("downloadSettings: %w", err)
++					}
+ 				}
+-				if alpnAny, ok := tlsAny["alpn"].([]any); ok && len(alpnAny) > 0 {
+-					alpnList := make([]string, 0, len(alpnAny))
+-					for _, a := range alpnAny {
+-						if s, ok := a.(string); ok {
+-							alpnList = append(alpnList, s)
++				ds["client-fingerprint"] = fp
++			}
++			if alpnAny, ok := tlsAny["alpn"].([]any); ok && len(alpnAny) > 0 {
++				alpnList := make([]string, 0, len(alpnAny))
++				for _, a := range alpnAny {
++					if s, ok := a.(string); ok && s != "" {
++						if strict {
++							if err := checkNoControlChars(s); err != nil {
++								return fmt.Errorf("downloadSettings: %w", err)
++							}
+ 						}
++						alpnList = append(alpnList, s)
++					}
++				}
++				if len(alpnList) > 0 {
++					ds["alpn"] = alpnList
++				}
++			}
++			// Preserve explicit false so parent skip-cert-verify is not inherited.
++			if v, ok := tlsAny["allowInsecure"].(bool); ok {
++				ds["skip-cert-verify"] = v
++			}
++			if rawVCN, exists := tlsAny["verifyPeerCertByName"]; exists && rawVCN != nil {
++				if vcn, err := validateSingleCertName(rawVCN); err != nil {
++					if strict {
++						return fmt.Errorf("downloadSettings: tlsSettings: %w", err)
+ 					}
+-					if len(alpnList) > 0 {
+-						ds["alpn"] = alpnList
++				} else if vcn != "" {
++					ds["name-cert-verify"] = vcn
++				}
++			}
++			if rawPin, exists := tlsAny["pinnedPeerCertSha256"]; exists && rawPin != nil {
++				if pin, err := validateSingleSHA256Pin(rawPin); err != nil {
++					if strict {
++						return fmt.Errorf("downloadSettings: tlsSettings: %w", err)
+ 					}
++				} else if pin != "" {
++					ds["fingerprint"] = pin
+ 				}
+-				if v, ok := tlsAny["allowInsecure"].(bool); ok && v {
+-					ds["skip-cert-verify"] = true
++			}
++			if rawECH, exists := tlsAny["echConfigList"]; exists && rawECH != nil && rawECH != "" {
++				if echCfg, err := validateECHConfigList(rawECH); err != nil {
++					if strict {
++						return fmt.Errorf("downloadSettings: tlsSettings: %w", err)
++					}
++				} else if echCfg != "" {
++					ds["ech-opts"] = map[string]any{"enable": true, "config": echCfg}
+ 				}
+ 			}
++		}
+ 
+-			if sec == "reality" {
+-				if realityAny, ok := dsAny["realitySettings"].(map[string]any); ok {
+-					realityOpts := make(map[string]any)
+-					if pk, ok := realityAny["publicKey"].(string); ok && pk != "" {
+-						realityOpts["public-key"] = pk
+-					}
+-					if sid, ok := realityAny["shortId"].(string); ok && sid != "" {
+-						realityOpts["short-id"] = sid
++		if sec == "reality" {
++			pk := ""
++			if realityAny != nil {
++				if p, ok := realityAny["password"].(string); ok && strings.TrimSpace(p) != "" {
++					pk = strings.TrimSpace(p)
++				} else if p, ok := realityAny["publicKey"].(string); ok && strings.TrimSpace(p) != "" {
++					pk = strings.TrimSpace(p)
++				}
++			}
++			if strict && pk == "" {
++				return errors.New("downloadSettings: reality requires a public key")
++			}
++			if realityAny != nil {
++				if sn, ok := realityAny["serverName"].(string); ok && sn != "" {
++					if strict {
++						if err := checkNoControlChars(sn); err != nil {
++							return fmt.Errorf("downloadSettings: %w", err)
++						}
+ 					}
+-					if len(realityOpts) > 0 {
+-						ds["reality-opts"] = realityOpts
++					ds["servername"] = sn
++				}
++				if fp, ok := realityAny["fingerprint"].(string); ok && fp != "" {
++					if strict {
++						if err := checkNoControlChars(fp); err != nil {
++							return fmt.Errorf("downloadSettings: %w", err)
++						}
+ 					}
++					ds["client-fingerprint"] = fp
+ 				}
+ 			}
++			realityOpts := make(map[string]any)
++			if pk != "" {
++				realityOpts["public-key"] = pk
++				realityOpts["support-x25519mlkem768"] = true
++			}
++			if realityAny != nil {
++				if sid, ok := realityAny["shortId"].(string); ok && sid != "" {
++					realityOpts["short-id"] = sid
++				}
++			}
++			if len(realityOpts) > 0 {
++				ds["reality-opts"] = realityOpts
++			}
+ 		}
+ 
+-		if xhttpAny, ok := dsAny["xhttpSettings"].(map[string]any); ok {
++		xhttpAny, ok := dsAny["xhttpSettings"].(map[string]any)
++		if !ok {
++			xhttpAny, _ = dsAny["splithttpSettings"].(map[string]any)
++		}
++		if xhttpAny != nil {
++			dsExtraAny, _ := xhttpAny["extra"].(map[string]any)
+ 			if path, ok := xhttpAny["path"].(string); ok && path != "" {
++				if strict {
++					if err := checkNoControlChars(path); err != nil {
++						return fmt.Errorf("downloadSettings: %w", err)
++					}
++				}
+ 				ds["path"] = path
+ 			}
+ 			if host, ok := xhttpAny["host"].(string); ok && host != "" {
++				if strict {
++					if err := checkNoControlChars(host); err != nil {
++						return fmt.Errorf("downloadSettings: %w", err)
++					}
++				}
+ 				ds["host"] = host
+ 			}
+-			if headers, ok := xhttpAny["headers"].(map[string]any); ok && len(headers) > 0 {
++			if headers, ok := dsExtraAny["headers"].(map[string]any); ok && len(headers) > 0 {
++				if strict {
++					if err := checkHeaderMapControlChars(headers); err != nil {
++						return fmt.Errorf("downloadSettings: %w", err)
++					}
++				}
++				ds["headers"] = headers
++			} else if headers, ok := xhttpAny["headers"].(map[string]any); ok && len(headers) > 0 {
++				if strict {
++					if err := checkHeaderMapControlChars(headers); err != nil {
++						return fmt.Errorf("downloadSettings: %w", err)
++					}
++				}
+ 				ds["headers"] = headers
+ 			}
+ 
+-			// xmux inside downloadSettings.xhttpSettings → download-settings.reuse-settings
+-			if xmuxAny, ok := xhttpAny["xmux"].(map[string]any); ok && len(xmuxAny) > 0 {
+-				if reuse := xmuxToReuse(xmuxAny); len(reuse) > 0 {
+-					ds["reuse-settings"] = reuse
+-				}
++			// xmux inside downloadSettings.xhttpSettings.extra takes precedence, like in xray-core.
++			if reuse := firstReuse(
++				dsExtraAny["xmux"], dsExtraAny["reuse-settings"], dsExtraAny["reuseSettings"],
++				xhttpAny["xmux"], xhttpAny["reuse-settings"], xhttpAny["reuseSettings"],
++			); reuse != nil {
++				ds["reuse-settings"] = reuse
+ 			}
+-			// xmux inside downloadSettings.xhttpSettings.extra takes precedence, like in xray-core
+-			if dsExtraAny, ok := xhttpAny["extra"].(map[string]any); ok {
+-				if xmuxAny, ok := dsExtraAny["xmux"].(map[string]any); ok && len(xmuxAny) > 0 {
+-					if reuse := xmuxToReuse(xmuxAny); len(reuse) > 0 {
+-						ds["reuse-settings"] = reuse
+-					}
+-				}
++			if bufSize, ok := xhttpReceiveBuffer(dsExtraAny, xhttpAny); ok {
++				ds["max-receive-buffer-per-stream"] = bufSize
+ 			}
+ 		}
+ 
+@@ -397,6 +778,7 @@ func parseXHTTPExtra(extra map[string]any, opts map[string]any) {
+ 			opts["download-settings"] = ds
+ 		}
+ 	}
++	return nil
+ }
+ 
+ func buildRealmOpts(serverURL, token, realmID string, stunServers []string) map[string]any {
+diff --git a/common/convert/xray.go b/common/convert/xray.go
+new file mode 100644
+index 0000000..6e6548b
+--- /dev/null
++++ b/common/convert/xray.go
+@@ -0,0 +1,1640 @@
++package convert
++
++import (
++	"bytes"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"math"
++	"net/url"
++	"slices"
++	"strconv"
++	"strings"
++	"unicode/utf8"
++
++	"github.com/metacubex/mihomo/log"
++)
++
++var xrayNotServers = map[string]bool{
++	"freedom":   true,
++	"direct":    true,
++	"blackhole": true,
++	"block":     true,
++	"dns":       true,
++	"loopback":  true,
++}
++
++type xrayConfig struct {
++	remarks   string
++	outbounds []*xrayOutbound
++	tags      map[string]*xrayOutbound
++	routed    map[string]bool
++	prefixes  []string
++	fallbacks map[string]bool
++	relays    map[string]bool
++	catchAll  bool
++}
++
++type xrayOutbound struct {
++	tag      string
++	protocol string
++	raw      map[string]any
++	relay    string
++	isServer bool
++}
++
++type xrayListing struct {
++	proxy    map[string]any
++	outbound *xrayOutbound
++	key      string
++	remarks  string
++	tag      string
++	main     bool
++}
++
++// ConvertsXrayJSON parses an Xray JSON configuration object or an array of
++// configurations into mihomo proxy maps, extracting only server outbounds.
++//
++// It returns matched=false when buf is not Xray JSON (including Clash YAML,
++// Clash JSON with a "proxies" key, sing-box JSON, and share-link lists).
++func ConvertsXrayJSON(buf []byte) ([]map[string]any, bool, error) {
++	data := bytes.TrimSpace(bytes.TrimPrefix(buf, []byte("\xef\xbb\xbf")))
++	if len(data) == 0 {
++		return nil, false, nil
++	}
++	if !bytes.HasPrefix(data, []byte("{")) && !bytes.HasPrefix(data, []byte("[")) && !bytes.Contains(data, []byte("://")) {
++		decoded, ok := decodeXrayBase64(data)
++		if !ok {
++			return nil, false, nil
++		}
++		decoded = bytes.TrimSpace(bytes.TrimPrefix(decoded, []byte("\xef\xbb\xbf")))
++		if !bytes.HasPrefix(decoded, []byte("{")) && !bytes.HasPrefix(decoded, []byte("[")) {
++			return nil, false, nil
++		}
++		data = decoded
++	}
++	if !bytes.HasPrefix(data, []byte("{")) && !bytes.HasPrefix(data, []byte("[")) {
++		return nil, false, nil
++	}
++	if !json.Valid(data) {
++		return nil, false, nil
++	}
++
++	var rawConfigs []map[string]any
++	switch data[0] {
++	case '{':
++		var root map[string]any
++		if json.Unmarshal(data, &root) != nil {
++			return nil, false, nil
++		}
++		if _, hasProxies := root["proxies"]; hasProxies {
++			return nil, false, nil
++		}
++		outbounds, ok := root["outbounds"].([]any)
++		if !ok || !isXrayOutboundsSlice(outbounds) {
++			return nil, false, nil
++		}
++		rawConfigs = []map[string]any{root}
++	case '[':
++		var items []any
++		if json.Unmarshal(data, &items) != nil {
++			return nil, false, nil
++		}
++		for _, item := range items {
++			root, ok := item.(map[string]any)
++			if !ok {
++				continue
++			}
++			if _, hasProxies := root["proxies"]; hasProxies {
++				continue
++			}
++			outbounds, ok := root["outbounds"].([]any)
++			if !ok || !isXrayOutboundsSlice(outbounds) {
++				continue
++			}
++			rawConfigs = append(rawConfigs, root)
++		}
++		if len(rawConfigs) == 0 {
++			return nil, false, nil
++		}
++	}
++
++	var listings []*xrayListing
++	for _, root := range rawConfigs {
++		cfg := parseXrayConfig(root)
++		var made []*xrayListing
++		for _, ob := range cfg.activeServers() {
++			proxy, err := convertXrayOutbound(cfg, ob)
++			if err != nil {
++				log.Warnln("[Xray JSON] skipped outbound (tag=%q, protocol=%q): %v", safeLabel(ob.tag), safeLabel(ob.protocol), err)
++				continue
++			}
++			canonical, err := json.Marshal(proxy)
++			if err != nil {
++				log.Warnln("[Xray JSON] skipped outbound (tag=%q, protocol=%q): failed to canonicalize proxy", safeLabel(ob.tag), safeLabel(ob.protocol))
++				continue
++			}
++			made = append(made, &xrayListing{
++				proxy:    proxy,
++				outbound: ob,
++				key:      string(canonical),
++				remarks:  cfg.remarks,
++				tag:      ob.tag,
++			})
++		}
++
++		mainKey := ""
++		for _, l := range made {
++			if l.tag == "proxy" {
++				mainKey = l.key
++				break
++			}
++		}
++		if first := cfg.defaultOutbound(); mainKey == "" && first != nil && first.isServer && !cfg.isBalancerMember(first) {
++			for _, l := range made {
++				if l.outbound == first {
++					mainKey = l.key
++					break
++				}
++			}
++		}
++		if mainKey == "" && len(made) > 0 {
++			mainKey = made[0].key
++			for _, l := range made {
++				if l.key != mainKey {
++					mainKey = ""
++					break
++				}
++			}
++		}
++		for _, l := range made {
++			l.main = mainKey != "" && l.key == mainKey
++		}
++		listings = append(listings, made...)
++	}
++
++	if len(listings) == 0 {
++		return nil, true, errors.New("xray json has no supported proxy entries")
++	}
++
++	nameOf := func(l *xrayListing) string {
++		if l.remarks != "" {
++			return l.remarks
++		}
++		if l.tag != "" {
++			return l.tag
++		}
++		server, _ := l.proxy["server"].(string)
++		if port, ok := l.proxy["port"].(int); ok && server != "" {
++			return fmt.Sprintf("%s:%d", server, port)
++		}
++		return ""
++	}
++
++	entryName := make(map[string]string, len(listings))
++	for _, l := range listings {
++		if _, exists := entryName[l.key]; l.main && !exists {
++			entryName[l.key] = nameOf(l)
++		}
++	}
++	for _, l := range listings {
++		if _, exists := entryName[l.key]; !exists {
++			entryName[l.key] = nameOf(l)
++		}
++	}
++
++	type xrayEntry struct {
++		listing *xrayListing
++		name    string
++		main    bool
++	}
++	entries := make([]*xrayEntry, 0, len(listings))
++	byKey := make(map[string]*xrayEntry, len(listings))
++	for _, l := range listings {
++		name := entryName[l.key]
++		if l.main {
++			name = nameOf(l)
++		}
++		name = cleanXrayName(name, len(entries)+1)
++		dedupKey := l.key + "\x00" + name
++		if known := byKey[dedupKey]; known != nil {
++			if l.main && !known.main {
++				known.listing, known.main = l, true
++				entries = slices.DeleteFunc(entries, func(item *xrayEntry) bool { return item == known })
++				entries = append(entries, known)
++			}
++			continue
++		}
++		entry := &xrayEntry{listing: l, name: name, main: l.main}
++		byKey[dedupKey] = entry
++		entries = append(entries, entry)
++	}
++
++	names := make(map[string]int, len(entries))
++	proxies := make([]map[string]any, 0, len(entries))
++	allPlaceholder := true
++	placeholderNames := make([]string, 0, len(entries))
++	for _, entry := range entries {
++		proxy := entry.listing.proxy
++		finalName := uniqueName(names, entry.name)
++		proxy["name"] = finalName
++		proxies = append(proxies, proxy)
++
++		if isXrayPlaceholder(proxy) {
++			placeholderNames = append(placeholderNames, finalName)
++		} else {
++			allPlaceholder = false
++		}
++	}
++
++	if allPlaceholder && len(proxies) > 0 {
++		return nil, true, fmt.Errorf("xray json contains only placeholder entries (0.0.0.0 / 127.0.0.1:1080): %s", strings.Join(placeholderNames, "; "))
++	}
++
++	return proxies, true, nil
++}
++
++func decodeXrayBase64(data []byte) ([]byte, bool) {
++	compact := bytes.Map(func(r rune) rune {
++		if r == '\n' || r == '\r' || r == ' ' || r == '\t' {
++			return -1
++		}
++		return r
++	}, data)
++	if len(compact) == 0 {
++		return nil, false
++	}
++	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
++		decoded := make([]byte, enc.DecodedLen(len(compact)))
++		n, err := enc.Decode(decoded, compact)
++		if err == nil && utf8.Valid(decoded[:n]) {
++			return decoded[:n], true
++		}
++	}
++	return nil, false
++}
++
++// isXrayOutboundsSlice returns true when the first outbound carrying either
++// "protocol" (Xray) or "type" (sing-box) uses "protocol".
++func isXrayOutboundsSlice(outbounds []any) bool {
++	for _, item := range outbounds {
++		ob, ok := item.(map[string]any)
++		if !ok {
++			continue
++		}
++		if _, hasProtocol := ob["protocol"]; hasProtocol {
++			return true
++		}
++		if _, hasType := ob["type"]; hasType {
++			return false
++		}
++	}
++	return false
++}
++
++func parseXrayConfig(root map[string]any) *xrayConfig {
++	cfg := &xrayConfig{
++		remarks:   strField(root, "remarks"),
++		tags:      make(map[string]*xrayOutbound),
++		routed:    make(map[string]bool),
++		fallbacks: make(map[string]bool),
++		relays:    make(map[string]bool),
++	}
++	outbounds, _ := root["outbounds"].([]any)
++	for _, item := range outbounds {
++		raw, ok := item.(map[string]any)
++		if !ok {
++			continue
++		}
++		ob := &xrayOutbound{
++			tag:      strField(raw, "tag"),
++			protocol: strings.ToLower(strings.TrimSpace(strField(raw, "protocol"))),
++			raw:      raw,
++		}
++		ob.isServer = ob.protocol != "" && !xrayNotServers[ob.protocol]
++
++		stream := mapField(raw, "streamSettings")
++		ob.relay = strField(mapField(stream, "sockopt"), "dialerProxy")
++		if ob.relay == "" {
++			ob.relay = strField(mapField(raw, "proxySettings"), "tag")
++		}
++		if ob.relay != "" && ob.relay != ob.tag {
++			cfg.relays[ob.relay] = true
++		}
++
++		cfg.outbounds = append(cfg.outbounds, ob)
++		if ob.tag != "" {
++			if _, exists := cfg.tags[ob.tag]; !exists {
++				cfg.tags[ob.tag] = ob
++			}
++		}
++	}
++
++	routing := mapField(root, "routing")
++	if rules, ok := routing["rules"].([]any); ok {
++		for _, item := range rules {
++			rule, ok := item.(map[string]any)
++			if !ok {
++				continue
++			}
++			if tag := strField(rule, "outboundTag"); tag != "" {
++				cfg.routed[tag] = true
++			}
++			if xrayRuleTakesAll(rule) {
++				cfg.catchAll = true
++			}
++		}
++	}
++	if balancers, ok := routing["balancers"].([]any); ok {
++		for _, item := range balancers {
++			b, ok := item.(map[string]any)
++			if !ok {
++				continue
++			}
++			for _, prefix := range stringSliceField(b, "selector") {
++				if prefix != "" {
++					cfg.prefixes = append(cfg.prefixes, prefix)
++				}
++			}
++			if tag := strField(b, "fallbackTag"); tag != "" {
++				cfg.fallbacks[tag] = true
++			}
++		}
++	}
++	cfg.prefixes = shortestPrefixes(cfg.prefixes)
++	return cfg
++}
++
++func shortestPrefixes(prefixes []string) []string {
++	slices.Sort(prefixes)
++	kept := make([]string, 0, len(prefixes))
++	for _, prefix := range prefixes {
++		if len(kept) == 0 || !strings.HasPrefix(prefix, kept[len(kept)-1]) {
++			kept = append(kept, prefix)
++		}
++	}
++	return kept
++}
++
++func (c *xrayConfig) selects(tag string) bool {
++	at, _ := slices.BinarySearch(c.prefixes, tag)
++	if at < len(c.prefixes) && c.prefixes[at] == tag {
++		return true
++	}
++	return at > 0 && strings.HasPrefix(tag, c.prefixes[at-1])
++}
++
++func (c *xrayConfig) isBalancerMember(ob *xrayOutbound) bool {
++	return ob.tag != "" && (c.fallbacks[ob.tag] || c.selects(ob.tag))
++}
++
++func (c *xrayConfig) defaultOutbound() *xrayOutbound {
++	if len(c.outbounds) == 0 || c.catchAll {
++		return nil
++	}
++	return c.outbounds[0]
++}
++
++func isXrayPlaceholder(proxy map[string]any) bool {
++	server, _ := proxy["server"].(string)
++	if server == "0.0.0.0" {
++		return true
++	}
++	// 3x-ui status nodes for expired/depleted subscriptions use local SOCKS 127.0.0.1:1080 without auth.
++	pType, _ := proxy["type"].(string)
++	port, _ := proxy["port"].(int)
++	user, _ := proxy["username"].(string)
++	pass, _ := proxy["password"].(string)
++	return pType == "socks5" && server == "127.0.0.1" && port == 1080 && user == "" && pass == ""
++}
++
++func (c *xrayConfig) activeServers() []*xrayOutbound {
++	hasServerRoute := false
++	for tag := range c.routed {
++		if ob := c.tags[tag]; ob != nil && ob.isServer {
++			hasServerRoute = true
++			break
++		}
++	}
++	hasRouting := c.catchAll || hasServerRoute || len(c.prefixes) > 0 || len(c.fallbacks) > 0
++	if hasRouting {
++		var chosen []*xrayOutbound
++		first := c.defaultOutbound()
++		for _, ob := range c.outbounds {
++			if !ob.isServer {
++				continue
++			}
++			if ob == first || c.isBalancerMember(ob) || (ob.tag != "" && c.routed[ob.tag]) {
++				chosen = append(chosen, ob)
++			}
++		}
++		if len(chosen) > 0 {
++			return chosen
++		}
++	}
++	var fallback []*xrayOutbound
++	for _, ob := range c.outbounds {
++		if ob.isServer && (ob.tag == "" || !c.relays[ob.tag]) {
++			fallback = append(fallback, ob)
++		}
++	}
++	return fallback
++}
++
++func xrayRuleTakesAll(rule map[string]any) bool {
++	matched := false
++	for k := range rule {
++		switch strings.ToLower(k) {
++		case "type", "outboundtag", "balancertag", "ruletag":
++		case "network":
++			networks := strings.ToLower(strings.Join(stringSliceValue(rule[k]), ","))
++			if !strings.Contains(networks, "tcp") || !strings.Contains(networks, "udp") {
++				return false
++			}
++			matched = true
++		case "port":
++			port, ok := rule[k].(string)
++			if !ok {
++				return false
++			}
++			port = strings.ReplaceAll(port, " ", "")
++			if port != "0-65535" && port != "1-65535" {
++				return false
++			}
++			matched = true
++		default:
++			return false
++		}
++	}
++	return matched
++}
++
++func convertXrayOutbound(cfg *xrayConfig, ob *xrayOutbound) (map[string]any, error) {
++	if ob.relay != "" {
++		target := cfg.tags[ob.relay]
++		if target == nil {
++			return nil, errors.New("dialerProxy target not found")
++		}
++		if target.protocol == "blackhole" || target.protocol == "block" {
++			return nil, errors.New("dialerProxy target blocks traffic")
++		}
++	}
++
++	settings := mapField(ob.raw, "settings")
++	stream := mapField(ob.raw, "streamSettings")
++	protocol := ob.protocol
++
++	proxy := make(map[string]any, 20)
++	var err error
++	switch protocol {
++	case "vless":
++		err = fillXrayVLESS(proxy, settings)
++	case "vmess":
++		err = fillXrayVMess(proxy, settings)
++	case "trojan":
++		err = fillXrayTrojan(proxy, settings)
++	case "shadowsocks":
++		err = fillXrayShadowsocks(proxy, settings)
++	case "socks":
++		err = fillXraySocks(proxy, settings)
++	case "http":
++		err = fillXrayHTTPProxy(proxy, settings)
++	case "hysteria":
++		return convertXrayHysteria2(ob, settings, stream)
++	default:
++		return nil, fmt.Errorf("unsupported protocol %q", safeLabel(protocol))
++	}
++	if err != nil {
++		return nil, err
++	}
++
++	if err := applyXrayStream(proxy, protocol, stream, safeLabel(ob.tag)); err != nil {
++		return nil, err
++	}
++
++	return proxy, nil
++}
++
++func convertXrayHysteria2(ob *xrayOutbound, settings, stream map[string]any) (map[string]any, error) {
++	if settings == nil {
++		return nil, errors.New("outbound has no settings")
++	}
++	version, ok := asXrayInt(settings["version"])
++	if !ok || version != 2 {
++		return nil, errors.New("only hysteria version 2 is supported")
++	}
++	server, port, err := parseXrayEndpoint(settings)
++	if err != nil {
++		return nil, err
++	}
++	network := xrayStreamNetwork(stream)
++	if network != "hysteria" {
++		return nil, errors.New("hysteria outbound requires hysteria transport")
++	}
++	sec := strings.ToLower(strings.TrimSpace(strField(stream, "security")))
++	if sec != "tls" {
++		return nil, errors.New("hysteria2 requires tls security")
++	}
++
++	if rawMask, exists := stream["finalmask"]; exists && rawMask != nil {
++		mask, ok := rawMask.(map[string]any)
++		if !ok {
++			return nil, errors.New("finalmask is unsupported")
++		}
++		filtered := make(map[string]any, len(mask))
++		for k, v := range mask {
++			if strings.EqualFold(k, "quicParams") {
++				continue
++			}
++			filtered[k] = v
++		}
++		clientOnly, err := classifyFinalMask(filtered)
++		if err != nil {
++			return nil, err
++		}
++		if clientOnly {
++			log.Warnln("[Xray JSON] node %q uses finalmask (fragment/filter) which is not applied; connecting directly", safeLabel(ob.tag))
++		}
++	}
++
++	hSettings := mapField(stream, "hysteriaSettings")
++	proxy := map[string]any{
++		"type":   "hysteria2",
++		"server": server,
++		"port":   port,
++	}
++	if auth := strField(hSettings, "auth"); auth != "" {
++		if err := checkNoControlChars(auth); err != nil {
++			return nil, err
++		}
++		proxy["password"] = auth
++	}
++
++	if err := applyXrayTLS(proxy, "hysteria2", mapField(stream, "tlsSettings"), ""); err != nil {
++		return nil, err
++	}
++
++	if quic := mapField(mapField(stream, "finalmask"), "quicParams"); quic != nil {
++		congestion := strings.ToLower(strField(quic, "congestion"))
++		allowUp := congestion == "" || congestion == "brutal" || congestion == "force-brutal"
++		if allowUp {
++			if up, ok := parseXrayBandwidthMbps(quic["brutalUp"]); ok && up > 0 {
++				proxy["up"] = fmt.Sprintf("%d Mbps", up)
++			}
++		}
++		if down, ok := parseXrayBandwidthMbps(quic["brutalDown"]); ok && down > 0 {
++			proxy["down"] = fmt.Sprintf("%d Mbps", down)
++		}
++	}
++
++	return proxy, nil
++}
++
++func xraySingleServer(settings map[string]any, listKey string, withUsers bool) (server, user map[string]any, err error) {
++	if settings == nil {
++		return nil, nil, errors.New("outbound has no settings")
++	}
++	if _, flat := settings["address"]; flat {
++		return settings, settings, nil
++	}
++	items, ok := settings[listKey].([]any)
++	if !ok || len(items) != 1 {
++		return nil, nil, errors.New("expected single server entry")
++	}
++	srv, ok := items[0].(map[string]any)
++	if !ok {
++		return nil, nil, errors.New("invalid server entry")
++	}
++	if !withUsers {
++		return srv, srv, nil
++	}
++	users, exists := srv["users"]
++	if !exists || users == nil {
++		return srv, nil, nil
++	}
++	userList, ok := users.([]any)
++	if !ok {
++		return nil, nil, errors.New("invalid users list")
++	}
++	switch len(userList) {
++	case 0:
++		return srv, nil, nil
++	case 1:
++		u, ok := userList[0].(map[string]any)
++		if !ok {
++			return nil, nil, errors.New("invalid user entry")
++		}
++		return srv, u, nil
++	default:
++		return nil, nil, errors.New("expected single user entry")
++	}
++}
++
++func parseXrayEndpoint(server map[string]any) (string, int, error) {
++	host := strings.TrimSpace(strField(server, "address"))
++	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
++	if host == "" {
++		return "", 0, errors.New("missing server address")
++	}
++	if err := checkNoControlChars(host); err != nil {
++		return "", 0, err
++	}
++	port, err := parseXrayPort(server["port"])
++	if err != nil {
++		return "", 0, err
++	}
++	return host, port, nil
++}
++
++func parseXrayPort(raw any) (int, error) {
++	switch v := raw.(type) {
++	case float64:
++		if v != math.Trunc(v) || v < 1 || v > 65535 {
++			return 0, errors.New("port out of range [1..65535]")
++		}
++		return int(v), nil
++	case string:
++		s := strings.TrimSpace(v)
++		n, err := strconv.Atoi(s)
++		if err != nil || n < 1 || n > 65535 {
++			return 0, errors.New("port out of range [1..65535]")
++		}
++		return n, nil
++	default:
++		return 0, errors.New("invalid port")
++	}
++}
++
++func fillXrayVLESS(proxy, settings map[string]any) error {
++	srv, user, err := xraySingleServer(settings, "vnext", true)
++	if err != nil {
++		return err
++	}
++	host, port, err := parseXrayEndpoint(srv)
++	if err != nil {
++		return err
++	}
++	if user == nil {
++		return errors.New("missing user entry")
++	}
++	uuid := strField(user, "id")
++	if uuid == "" {
++		return errors.New("missing uuid")
++	}
++	if err := checkNoControlChars(uuid); err != nil {
++		return err
++	}
++	encryption := strField(user, "encryption")
++	if encryption == "" {
++		encryption = "none"
++	}
++	proxy["type"] = "vless"
++	proxy["server"] = host
++	proxy["port"] = port
++	proxy["uuid"] = uuid
++	proxy["encryption"] = encryption
++	proxy["udp"] = true
++	proxy["xudp"] = true
++	if flow := strings.ToLower(strings.TrimSpace(strField(user, "flow"))); flow != "" && flow != "none" {
++		proxy["flow"] = flow
++	}
++	return nil
++}
++
++func fillXrayVMess(proxy, settings map[string]any) error {
++	srv, user, err := xraySingleServer(settings, "vnext", true)
++	if err != nil {
++		return err
++	}
++	host, port, err := parseXrayEndpoint(srv)
++	if err != nil {
++		return err
++	}
++	if user == nil {
++		return errors.New("missing user entry")
++	}
++	uuid := strField(user, "id")
++	if uuid == "" {
++		return errors.New("missing uuid")
++	}
++	if err := checkNoControlChars(uuid); err != nil {
++		return err
++	}
++	cipher := strField(user, "security")
++	if cipher == "" {
++		cipher = "auto"
++	}
++	proxy["type"] = "vmess"
++	proxy["server"] = host
++	proxy["port"] = port
++	proxy["uuid"] = uuid
++	proxy["alterId"] = 0
++	proxy["cipher"] = cipher
++	proxy["udp"] = true
++	proxy["xudp"] = true
++	for _, exp := range strings.Split(strField(user, "experiments"), "|") {
++		if strings.EqualFold(strings.TrimSpace(exp), "authenticatedlength") {
++			proxy["authenticated-length"] = true
++		}
++	}
++	return nil
++}
++
++func fillXrayTrojan(proxy, settings map[string]any) error {
++	srv, _, err := xraySingleServer(settings, "servers", false)
++	if err != nil {
++		return err
++	}
++	host, port, err := parseXrayEndpoint(srv)
++	if err != nil {
++		return err
++	}
++	password := strField(srv, "password")
++	if password == "" {
++		return errors.New("missing password")
++	}
++	proxy["type"] = "trojan"
++	proxy["server"] = host
++	proxy["port"] = port
++	proxy["password"] = password
++	proxy["udp"] = true
++	return nil
++}
++
++func fillXrayShadowsocks(proxy, settings map[string]any) error {
++	srv, _, err := xraySingleServer(settings, "servers", false)
++	if err != nil {
++		return err
++	}
++	host, port, err := parseXrayEndpoint(srv)
++	if err != nil {
++		return err
++	}
++	method := strField(srv, "method")
++	switch strings.ToLower(method) {
++	case "aead_aes_128_gcm":
++		method = "aes-128-gcm"
++	case "aead_aes_256_gcm":
++		method = "aes-256-gcm"
++	case "aead_chacha20_poly1305":
++		method = "chacha20-ietf-poly1305"
++	case "aead_xchacha20_poly1305":
++		method = "xchacha20-ietf-poly1305"
++	}
++	password := strField(srv, "password")
++	if method == "" || password == "" {
++		return errors.New("missing cipher or password")
++	}
++	if isUnsupportedSSCipher(method) {
++		return fmt.Errorf("unsupported shadowsocks cipher %q", safeLabel(method))
++	}
++	proxy["type"] = "ss"
++	proxy["server"] = host
++	proxy["port"] = port
++	proxy["cipher"] = method
++	proxy["password"] = password
++	proxy["udp"] = true
++	return nil
++}
++
++func isUnsupportedSSCipher(method string) bool {
++	switch strings.ToLower(method) {
++	case "chacha20-poly1305", "xchacha20-poly1305",
++		"plain", "dummy", "rc4", "salsa20",
++		"bf-cfb", "cast5-cfb", "des-cfb", "seed-cfb", "table":
++		return true
++	default:
++		return false
++	}
++}
++
++func fillXraySocks(proxy, settings map[string]any) error {
++	srv, user, err := xraySingleServer(settings, "servers", true)
++	if err != nil {
++		return err
++	}
++	host, port, err := parseXrayEndpoint(srv)
++	if err != nil {
++		return err
++	}
++	proxy["type"] = "socks5"
++	proxy["server"] = host
++	proxy["port"] = port
++	proxy["udp"] = true
++	if user != nil {
++		if u := strField(user, "user"); u != "" {
++			proxy["username"] = u
++		}
++		if p := strField(user, "pass"); p != "" {
++			proxy["password"] = p
++		}
++	}
++	return nil
++}
++
++func fillXrayHTTPProxy(proxy, settings map[string]any) error {
++	srv, user, err := xraySingleServer(settings, "servers", true)
++	if err != nil {
++		return err
++	}
++	host, port, err := parseXrayEndpoint(srv)
++	if err != nil {
++		return err
++	}
++	proxy["type"] = "http"
++	proxy["server"] = host
++	proxy["port"] = port
++	if user != nil {
++		if u := strField(user, "user"); u != "" {
++			proxy["username"] = u
++		}
++		if p := strField(user, "pass"); p != "" {
++			proxy["password"] = p
++		}
++	}
++	if headers := mapField(settings, "headers"); len(headers) > 0 {
++		if err := checkHeaderMapControlChars(headers); err != nil {
++			return err
++		}
++		strHeaders := make(map[string]string, len(headers))
++		for k, v := range headers {
++			if s, ok := v.(string); ok {
++				strHeaders[k] = s
++			}
++		}
++		if len(strHeaders) > 0 {
++			proxy["headers"] = strHeaders
++		}
++	}
++	return nil
++}
++
++func xrayStreamNetwork(stream map[string]any) string {
++	network := strings.ToLower(strings.TrimSpace(strField(stream, "method")))
++	if network == "" {
++		network = strings.ToLower(strings.TrimSpace(strField(stream, "network")))
++	}
++	switch network {
++	case "", "raw", "tcp":
++		return "tcp"
++	case "websocket":
++		return "ws"
++	case "splithttp":
++		return "xhttp"
++	case "mkcp":
++		return "kcp"
++	case "h2":
++		return "http"
++	default:
++		return network
++	}
++}
++
++func applyXrayStream(proxy map[string]any, protocol string, stream map[string]any, label string) error {
++	network := xrayStreamNetwork(stream)
++	sec := strings.ToLower(strings.TrimSpace(strField(stream, "security")))
++
++	if stream != nil {
++		clientOnly, err := classifyFinalMask(stream["finalmask"])
++		if err != nil {
++			return err
++		}
++		if clientOnly {
++			log.Warnln("[Xray JSON] node %q uses finalmask (fragment/filter) which is not applied; connecting directly", label)
++		}
++	}
++
++	switch protocol {
++	case "socks":
++		if network != "tcp" || (sec != "" && sec != "none") {
++			return errors.New("socks over transport or tls is unsupported")
++		}
++		if headerType := strings.ToLower(strField(mapField(firstMap(stream, "rawSettings", "tcpSettings"), "header"), "type")); headerType != "" && headerType != "none" {
++			return errors.New("socks with tcp header is unsupported")
++		}
++		return nil
++	case "http":
++		if network != "tcp" {
++			return errors.New("http proxy over transport is unsupported")
++		}
++		if headerType := strings.ToLower(strField(mapField(firstMap(stream, "rawSettings", "tcpSettings"), "header"), "type")); headerType != "" && headerType != "none" {
++			return errors.New("http proxy with tcp header is unsupported")
++		}
++		if sec == "reality" {
++			return errors.New("http proxy over reality is unsupported")
++		}
++		if sec != "" && sec != "none" && sec != "tls" {
++			return errors.New("unsupported security mode")
++		}
++		if sec == "tls" {
++			return applyXrayTLS(proxy, "http", mapField(stream, "tlsSettings"), "")
++		}
++		return nil
++	case "vless":
++		switch network {
++		case "tcp", "ws", "httpupgrade", "grpc", "http", "xhttp":
++		default:
++			return fmt.Errorf("unsupported transport %q", safeLabel(network))
++		}
++	case "vmess":
++		switch network {
++		case "tcp", "ws", "httpupgrade", "grpc", "http", "kcp":
++		default:
++			return fmt.Errorf("unsupported transport %q", safeLabel(network))
++		}
++	case "trojan":
++		switch network {
++		case "tcp", "ws", "httpupgrade", "grpc":
++		default:
++			return fmt.Errorf("unsupported transport %q", safeLabel(network))
++		}
++	case "shadowsocks":
++		if network != "tcp" {
++			return fmt.Errorf("unsupported transport %q", safeLabel(network))
++		}
++		if sec != "" && sec != "none" {
++			return errors.New("shadowsocks stream security is unsupported")
++		}
++		return nil
++	}
++
++	if protocol == "vless" {
++		if flow, ok := proxy["flow"].(string); ok && flow != "" {
++			if network != "tcp" {
++				delete(proxy, "flow")
++			} else if flow != "xtls-rprx-vision" && flow != "xtls-rprx-vision-udp443" {
++				return errors.New("unsupported flow")
++			}
++		}
++	}
++
++	wsHostFallback := ""
++	switch network {
++	case "ws":
++		wsHostFallback = xrayWSFallbackHost(mapField(stream, "wsSettings"))
++	case "httpupgrade":
++		wsHostFallback = xrayWSFallbackHost(mapField(stream, "httpupgradeSettings"))
++	}
++
++	switch sec {
++	case "", "none":
++	case "tls":
++		if err := applyXrayTLS(proxy, protocol, mapField(stream, "tlsSettings"), wsHostFallback); err != nil {
++			return err
++		}
++	case "reality":
++		if network == "ws" || network == "httpupgrade" {
++			return errors.New("REALITY is not supported with ws/httpupgrade transport")
++		}
++		if err := applyXrayReality(proxy, protocol, mapField(stream, "realitySettings")); err != nil {
++			return err
++		}
++	default:
++		return errors.New("unsupported security mode")
++	}
++
++	if err := applyXrayTransport(proxy, network, stream, sec == "reality"); err != nil {
++		return err
++	}
++
++	if xraySockoptTFO(mapField(stream, "sockopt")) {
++		proxy["tfo"] = true
++	}
++
++	return nil
++}
++
++func applyXrayTLS(proxy map[string]any, protocol string, tls map[string]any, wsHostFallback string) error {
++	proxy["tls"] = true
++	sniKey := "servername"
++	if protocol == "trojan" || protocol == "http" || protocol == "hysteria2" {
++		sniKey = "sni"
++	}
++
++	sni := strField(tls, "serverName")
++	if sni == "" && wsHostFallback != "" {
++		sni = wsHostFallback
++	}
++	if sni != "" {
++		if err := checkNoControlChars(sni); err != nil {
++			return err
++		}
++		proxy[sniKey] = sni
++	}
++
++	if protocol == "vless" || protocol == "vmess" || protocol == "trojan" {
++		fp := strField(tls, "fingerprint")
++		if fp == "" {
++			fp = "random"
++		} else if err := checkNoControlChars(fp); err != nil {
++			return err
++		}
++		proxy["client-fingerprint"] = fp
++	}
++
++	if alpn := parseXrayALPN(tls["alpn"]); len(alpn) > 0 {
++		for _, a := range alpn {
++			if err := checkNoControlChars(a); err != nil {
++				return err
++			}
++		}
++		proxy["alpn"] = alpn
++	}
++
++	if v, ok := tls["allowInsecure"].(bool); ok {
++		proxy["skip-cert-verify"] = v
++	}
++
++	if rawVCN, exists := tls["verifyPeerCertByName"]; exists && rawVCN != nil {
++		vcn, err := validateSingleCertName(rawVCN)
++		if err != nil {
++			return err
++		}
++		if vcn != "" {
++			proxy["name-cert-verify"] = vcn
++		}
++	}
++
++	if rawPin, exists := tls["pinnedPeerCertSha256"]; exists && rawPin != nil {
++		pin, err := validateSingleSHA256Pin(rawPin)
++		if err != nil {
++			return err
++		}
++		if pin != "" {
++			proxy["fingerprint"] = pin
++		}
++	}
++
++	if rawECH, exists := tls["echConfigList"]; exists && rawECH != nil && rawECH != "" {
++		echCfg, err := validateECHConfigList(rawECH)
++		if err != nil {
++			return err
++		}
++		if echCfg != "" {
++			proxy["ech-opts"] = map[string]any{"enable": true, "config": echCfg}
++		}
++	}
++	return nil
++}
++
++func applyXrayReality(proxy map[string]any, protocol string, reality map[string]any) error {
++	if reality == nil {
++		return errors.New("reality requires a public key")
++	}
++	if pqv := strField(reality, "mldsa65Verify"); pqv != "" {
++		return errors.New("REALITY ML-DSA-65 verification is unsupported")
++	}
++	// Xray 25+ uses "password" for the client public key and prefers it over "publicKey".
++	pbk := strings.TrimSpace(strField(reality, "password"))
++	if pbk == "" {
++		pbk = strings.TrimSpace(strField(reality, "publicKey"))
++	}
++	if pbk == "" {
++		return errors.New("reality requires a public key")
++	}
++	if err := checkNoControlChars(pbk); err != nil {
++		return err
++	}
++
++	proxy["tls"] = true
++	sniKey := "servername"
++	if protocol == "trojan" {
++		sniKey = "sni"
++	}
++	if sni := strField(reality, "serverName"); sni != "" {
++		if err := checkNoControlChars(sni); err != nil {
++			return err
++		}
++		proxy[sniKey] = sni
++	}
++
++	fp := strField(reality, "fingerprint")
++	if fp == "" {
++		fp = "random"
++	} else if err := checkNoControlChars(fp); err != nil {
++		return err
++	}
++	proxy["client-fingerprint"] = fp
++
++	realityOpts := map[string]any{
++		"public-key":             pbk,
++		"support-x25519mlkem768": true,
++	}
++	if sid := strField(reality, "shortId"); sid != "" {
++		if err := checkNoControlChars(sid); err != nil {
++			return err
++		}
++		realityOpts["short-id"] = sid
++	}
++	proxy["reality-opts"] = realityOpts
++	return nil
++}
++
++func applyXrayTransport(proxy map[string]any, network string, stream map[string]any, parentReality bool) error {
++	switch network {
++	case "tcp":
++		settings := firstMap(stream, "rawSettings", "tcpSettings")
++		header := mapField(settings, "header")
++		headerType := strings.ToLower(strings.TrimSpace(strField(header, "type")))
++		switch headerType {
++		case "", "none":
++			proxy["network"] = "tcp"
++		case "http":
++			proxy["network"] = "http"
++			request := mapField(header, "request")
++			httpOpts := map[string]any{}
++			if method := strField(request, "method"); method != "" {
++				if err := checkNoControlChars(method); err != nil {
++					return err
++				}
++				httpOpts["method"] = method
++			}
++			paths := stringSliceField(request, "path")
++			if len(paths) == 0 {
++				paths = []string{"/"}
++			}
++			for i, p := range paths {
++				if err := checkNoControlChars(p); err != nil {
++					return err
++				}
++				paths[i] = leadingSlash(p)
++			}
++			httpOpts["path"] = paths
++			if rawHeaders := mapField(request, "headers"); len(rawHeaders) > 0 {
++				headers := make(map[string][]string, len(rawHeaders))
++				for k, v := range rawHeaders {
++					if err := checkNoControlChars(k); err != nil {
++						return err
++					}
++					vals := stringSliceValue(v)
++					for _, s := range vals {
++						if err := checkNoControlChars(s); err != nil {
++							return err
++						}
++					}
++					if len(vals) > 0 {
++						headers[k] = vals
++					}
++				}
++				if len(headers) > 0 {
++					httpOpts["headers"] = headers
++				}
++			}
++			proxy["http-opts"] = httpOpts
++		default:
++			return fmt.Errorf("unsupported tcp header type %q", safeLabel(headerType))
++		}
++		return nil
++
++	case "ws", "httpupgrade":
++		key := "wsSettings"
++		if network == "httpupgrade" {
++			key = "httpupgradeSettings"
++		}
++		settings := mapField(stream, key)
++		rawPath := strField(settings, "path")
++		if err := checkNoControlChars(rawPath); err != nil {
++			return err
++		}
++		ed, eh, path := parseWSEarlyData(rawPath)
++		if err := checkNoControlChars(eh); err != nil {
++			return err
++		}
++		path = leadingSlash(path)
++
++		headers := make(map[string]string)
++		if rawHeaders := mapField(settings, "headers"); len(rawHeaders) > 0 {
++			for k, v := range rawHeaders {
++				if err := checkNoControlChars(k); err != nil {
++					return err
++				}
++				s, ok := v.(string)
++				if !ok {
++					continue
++				}
++				if err := checkNoControlChars(s); err != nil {
++					return err
++				}
++				headers[k] = s
++			}
++		}
++		if host := strField(settings, "host"); host != "" {
++			if err := checkNoControlChars(host); err != nil {
++				return err
++			}
++			for k := range headers {
++				if strings.EqualFold(k, "host") {
++					delete(headers, k)
++				}
++			}
++			headers["Host"] = host
++		}
++
++		wsOpts := map[string]any{"path": path}
++		if len(headers) > 0 {
++			wsOpts["headers"] = headers
++		}
++		if network == "httpupgrade" {
++			wsOpts["v2ray-http-upgrade"] = true
++			if ed > 0 {
++				wsOpts["v2ray-http-upgrade-fast-open"] = true
++			}
++		} else if ed > 0 {
++			wsOpts["max-early-data"] = ed
++			if eh != "" {
++				wsOpts["early-data-header-name"] = eh
++			} else {
++				wsOpts["early-data-header-name"] = "Sec-WebSocket-Protocol"
++			}
++		}
++		proxy["network"] = "ws"
++		proxy["ws-opts"] = wsOpts
++		return nil
++
++	case "grpc":
++		settings := mapField(stream, "grpcSettings")
++		if multi, _ := settings["multiMode"].(bool); multi {
++			return errors.New("unsupported gRPC mode")
++		}
++		if mode := strField(settings, "mode"); mode != "" && !strings.EqualFold(mode, "gun") {
++			return errors.New("unsupported gRPC mode")
++		}
++		grpcOpts := map[string]any{}
++		if sn := strField(settings, "serviceName"); sn != "" {
++			if err := checkNoControlChars(sn); err != nil {
++				return err
++			}
++			grpcOpts["grpc-service-name"] = sn
++		}
++		if ua := strField(settings, "user_agent"); ua != "" {
++			if err := checkNoControlChars(ua); err != nil {
++				return err
++			}
++			grpcOpts["grpc-user-agent"] = ua
++		}
++		if authority := strField(settings, "authority"); authority != "" {
++			sni, _ := proxy["servername"].(string)
++			if sni == "" {
++				sni, _ = proxy["sni"].(string)
++			}
++			if !strings.EqualFold(authority, sni) {
++				log.Warnln("[Xray JSON] gRPC authority is not supported by mihomo and will be ignored")
++			}
++		}
++		proxy["network"] = "grpc"
++		if len(grpcOpts) > 0 {
++			proxy["grpc-opts"] = grpcOpts
++		}
++		return nil
++
++	case "http":
++		settings := mapField(stream, "httpSettings")
++		h2Opts := map[string]any{"path": leadingSlash(strField(settings, "path"))}
++		if err := checkNoControlChars(h2Opts["path"].(string)); err != nil {
++			return err
++		}
++		if hosts := stringSliceField(settings, "host"); len(hosts) > 0 {
++			for _, h := range hosts {
++				if err := checkNoControlChars(h); err != nil {
++					return err
++				}
++			}
++			h2Opts["host"] = hosts
++		}
++		proxy["network"] = "h2"
++		proxy["h2-opts"] = h2Opts
++		return nil
++
++	case "xhttp":
++		settings := firstMap(stream, "xhttpSettings", "splithttpSettings")
++		path := strField(settings, "path")
++		host := strField(settings, "host")
++		mode := strField(settings, "mode")
++		if err := checkNoControlChars(path, host, mode); err != nil {
++			return err
++		}
++
++		var extra map[string]any
++		if rawExtra, exists := settings["extra"]; exists && rawExtra != nil {
++			m, ok := rawExtra.(map[string]any)
++			if !ok {
++				return errors.New("xhttp extra must be an object")
++			}
++			extra = m
++		} else if len(settings) > 0 {
++			// Without "extra", Xray reads options directly from xhttpSettings.
++			extra = make(map[string]any, len(settings))
++			for k, v := range settings {
++				switch k {
++				case "host", "path", "mode":
++				default:
++					extra[k] = v
++				}
++			}
++		}
++
++		if mode == "" && extra != nil {
++			if rawMode, exists := extra["mode"]; exists && rawMode != nil {
++				m, ok := rawMode.(string)
++				if !ok {
++					return errors.New("unsupported xhttp mode")
++				}
++				mode = m
++			}
++		}
++		switch mode {
++		case "", "auto", "stream-one", "stream-up", "packet-up":
++		default:
++			return errors.New("unsupported xhttp mode")
++		}
++		if mode == "stream-one" && extra != nil {
++			if ds, exists := extra["downloadSettings"]; exists && ds != nil {
++				return errors.New("xhttp stream-one cannot be combined with downloadSettings")
++			}
++		}
++
++		xhttpOpts := make(map[string]any)
++		if path != "" {
++			xhttpOpts["path"] = path
++		}
++		if host != "" {
++			xhttpOpts["host"] = host
++		}
++		if mode != "" {
++			xhttpOpts["mode"] = mode
++		}
++		if len(extra) > 0 {
++			if err := parseXHTTPExtraChecked(extra, xhttpOpts, parentReality); err != nil {
++				return fmt.Errorf("xhttp: %w", err)
++			}
++		}
++		proxy["network"] = "xhttp"
++		proxy["xhttp-opts"] = xhttpOpts
++		return nil
++
++	case "kcp":
++		settings := mapField(stream, "kcpSettings")
++		mkcpOpts := make(map[string]any)
++		for _, pair := range [][2]string{
++			{"mtu", "mtu"},
++			{"tti", "tti"},
++			{"uplinkCapacity", "uplink-capacity"},
++			{"downlinkCapacity", "downlink-capacity"},
++			{"writeBufferSize", "write-buffer"},
++			{"readBufferSize", "read-buffer"},
++		} {
++			if n, ok := asXrayInt(settings[pair[0]]); ok && n >= 0 {
++				mkcpOpts[pair[1]] = n
++			}
++		}
++		if v, ok := settings["congestion"].(bool); ok {
++			mkcpOpts["congestion"] = v
++		}
++		if seed := strField(settings, "seed"); seed != "" {
++			mkcpOpts["seed"] = seed
++		}
++		if headerType := strField(mapField(settings, "header"), "type"); headerType != "" {
++			mkcpOpts["header"] = headerType
++		}
++		proxy["network"] = "mkcp"
++		if len(mkcpOpts) > 0 {
++			proxy["mkcp-opts"] = mkcpOpts
++		}
++		return nil
++
++	default:
++		return fmt.Errorf("unsupported transport %q", safeLabel(network))
++	}
++}
++
++func parseWSEarlyData(rawPath string) (ed int, eh string, outPath string) {
++	outPath = rawPath
++	base, query, hasQuery := strings.Cut(rawPath, "?")
++	if !hasQuery {
++		return 0, "", outPath
++	}
++	// Preserve remaining query parameters verbatim instead of re-encoding them.
++	parts := strings.Split(query, "&")
++	kept := make([]string, 0, len(parts))
++	for _, part := range parts {
++		key, val, _ := strings.Cut(part, "=")
++		switch {
++		case key == "ed" && val != "":
++			if n, err := strconv.Atoi(val); err == nil && n > 0 && ed == 0 {
++				ed = n
++				continue
++			}
++		case key == "eh" && val != "":
++			if eh == "" {
++				if decoded, err := url.QueryUnescape(val); err == nil {
++					eh = strings.ReplaceAll(decoded, ":", "")
++				} else {
++					eh = strings.ReplaceAll(val, ":", "")
++				}
++				continue
++			}
++		}
++		kept = append(kept, part)
++	}
++	if len(kept) == 0 {
++		outPath = base
++	} else if len(kept) != len(parts) {
++		outPath = base + "?" + strings.Join(kept, "&")
++	}
++	return ed, eh, outPath
++}
++
++func leadingSlash(path string) string {
++	if path == "" {
++		return "/"
++	}
++	if strings.HasPrefix(path, "/") {
++		return path
++	}
++	return "/" + path
++}
++
++func xraySockoptTFO(sockopt map[string]any) bool {
++	if sockopt == nil {
++		return false
++	}
++	switch v := sockopt["tcpFastOpen"].(type) {
++	case bool:
++		return v
++	case float64:
++		return v > 0
++	default:
++		return false
++	}
++}
++
++func parseXrayBandwidthMbps(raw any) (int, bool) {
++	if raw == nil {
++		return 0, false
++	}
++	text := ""
++	switch v := raw.(type) {
++	case float64:
++		text = strconv.FormatFloat(v, 'f', -1, 64)
++	case string:
++		text = v
++	default:
++		return 0, false
++	}
++	text = strings.ToLower(strings.TrimSpace(text))
++	if text == "" {
++		return 0, false
++	}
++	end := 0
++	for end < len(text) && (text[end] >= '0' && text[end] <= '9' || text[end] == '.') {
++		end++
++	}
++	if end == 0 {
++		return 0, false
++	}
++	number, err := strconv.ParseFloat(text[:end], 64)
++	if err != nil || number <= 0 || math.IsInf(number, 0) {
++		return 0, false
++	}
++	scale := map[string]float64{
++		"": 1, "b": 1, "bps": 1,
++		"k": 1e3, "kb": 1e3, "kbps": 1e3,
++		"m": 1e6, "mb": 1e6, "mbps": 1e6,
++		"g": 1e9, "gb": 1e9, "gbps": 1e9,
++		"t": 1e12, "tb": 1e12, "tbps": 1e12,
++	}
++	mult, ok := scale[strings.TrimSpace(text[end:])]
++	if !ok {
++		return 0, false
++	}
++	mbps := number * mult / 1e6
++	if mbps > 1e7 {
++		return 0, false
++	}
++	return int(math.Round(mbps)), true
++}
++
++func cleanXrayName(name string, number int) string {
++	name, _, _ = strings.Cut(name, "?serverDescription=")
++	name = strings.Join(strings.Fields(name), " ")
++	if name == "" {
++		return "proxy-" + strconv.Itoa(number)
++	}
++	return name
++}
++
++func safeLabel(s string) string {
++	s = strings.Join(strings.Fields(s), " ")
++	if len(s) > 64 {
++		return s[:64]
++	}
++	return s
++}
++
++func mapField(m map[string]any, key string) map[string]any {
++	if m == nil {
++		return nil
++	}
++	out, _ := m[key].(map[string]any)
++	return out
++}
++
++func firstMap(m map[string]any, keys ...string) map[string]any {
++	for _, k := range keys {
++		if out := mapField(m, k); out != nil {
++			return out
++		}
++	}
++	return nil
++}
++
++func strField(m map[string]any, key string) string {
++	if m == nil {
++		return ""
++	}
++	s, _ := m[key].(string)
++	return s
++}
++
++func xrayWSFallbackHost(settings map[string]any) string {
++	if host := strField(settings, "host"); host != "" {
++		return host
++	}
++	for k, v := range mapField(settings, "headers") {
++		if strings.EqualFold(k, "host") {
++			if s, ok := v.(string); ok && s != "" {
++				return s
++			}
++		}
++	}
++	return ""
++}
++
++func parseXrayALPN(raw any) []string {
++	switch v := raw.(type) {
++	case string:
++		parts := strings.Split(v, ",")
++		out := make([]string, 0, len(parts))
++		for _, p := range parts {
++			if trimmed := strings.TrimSpace(p); trimmed != "" {
++				out = append(out, trimmed)
++			}
++		}
++		return out
++	case []any:
++		out := make([]string, 0, len(v))
++		for _, item := range v {
++			if s, ok := item.(string); ok {
++				if trimmed := strings.TrimSpace(s); trimmed != "" {
++					out = append(out, trimmed)
++				}
++			}
++		}
++		return out
++	default:
++		return nil
++	}
++}
++
++func stringSliceField(m map[string]any, key string) []string {
++	if m == nil {
++		return nil
++	}
++	return stringSliceValue(m[key])
++}
++
++func stringSliceValue(raw any) []string {
++	switch v := raw.(type) {
++	case string:
++		if v == "" {
++			return nil
++		}
++		return []string{v}
++	case []any:
++		out := make([]string, 0, len(v))
++		for _, item := range v {
++			if s, ok := item.(string); ok && s != "" {
++				out = append(out, s)
++			}
++		}
++		return out
++	default:
++		return nil
++	}
++}
++
++func asXrayInt(raw any) (int, bool) {
++	switch v := raw.(type) {
++	case float64:
++		if v != math.Trunc(v) {
++			return 0, false
++		}
++		return int(v), true
++	case string:
++		n, err := strconv.Atoi(strings.TrimSpace(v))
++		return n, err == nil
++	default:
++		return 0, false
++	}
++}
+diff --git a/common/convert/xray_test.go b/common/convert/xray_test.go
+new file mode 100644
+index 0000000..5b2efa4
+--- /dev/null
++++ b/common/convert/xray_test.go
+@@ -0,0 +1,639 @@
++package convert_test
++
++import (
++	"encoding/base64"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/adapter"
++	. "github.com/metacubex/mihomo/common/convert"
++	"github.com/metacubex/mihomo/log"
++
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++func parseAllXrayProxies(t *testing.T, input string) []map[string]any {
++	t.Helper()
++	proxies, matched, err := ConvertsXrayJSON([]byte(input))
++	require.True(t, matched, "expected input to match Xray JSON")
++	require.NoError(t, err)
++	for i, p := range proxies {
++		parsed, err := adapter.ParseProxy(p)
++		require.NoError(t, err, "proxy[%d] (%v) failed adapter.ParseProxy", i, p["name"])
++		if parsed != nil {
++			_ = parsed.Close()
++		}
++	}
++	return proxies
++}
++
++func TestXrayDialerProxy(t *testing.T) {
++	proxies := parseAllXrayProxies(t, `{"outbounds":[
++		{"tag":"blocked","protocol":"socks","settings":{"address":"_","port":11},"streamSettings":{"sockopt":{"dialerProxy":"deny"}}},
++		{"tag":"missing","protocol":"socks","settings":{"address":"_","port":12},"streamSettings":{"sockopt":{"dialerProxy":"absent"}}},
++		{"tag":"alias","protocol":"socks","settings":{"address":"_","port":13},"proxySettings":{"tag":"deny-alias"}},
++		{"tag":"chained","protocol":"socks","settings":{"address":"_","port":14},"streamSettings":{"sockopt":{"dialerProxy":"hop"}}},
++		{"tag":"plain","protocol":"socks","settings":{"address":"_","port":15},"streamSettings":{"sockopt":{"dialerProxy":"direct"}}},
++		{"tag":"deny","protocol":"blackhole"},
++		{"tag":"deny-alias","protocol":"block"},
++		{"tag":"hop","protocol":"socks","settings":{"address":"_","port":16}},
++		{"tag":"direct","protocol":"freedom","settings":{"proxyProtocol":1},"streamSettings":{"sockopt":{"tcpFastOpen":true}}}
++	]}`)
++	require.Len(t, proxies, 2)
++	assert.Equal(t, "chained", proxies[0]["name"])
++	assert.Equal(t, "plain", proxies[1]["name"])
++	for _, proxy := range proxies {
++		assert.NotContains(t, proxy, "dialer-proxy")
++		assert.NotContains(t, proxy, "tfo")
++	}
++}
++
++func TestConvertsXrayJSONNonMatches(t *testing.T) {
++	cases := []struct {
++		name  string
++		input string
++	}{
++		{"empty", "   "},
++		{"clash yaml", "proxies:\n  - name: a\n    type: direct\n"},
++		{"clash json", `{"proxies":[{"name":"a","type":"direct"}]}`},
++		{"clash json with outbounds", `{"proxies":[{"name":"a","type":"direct"}],"outbounds":[{"protocol":"vless"}]}`},
++		{"sing-box json", `{"outbounds":[{"type":"vless","tag":"p","server":"example.com","server_port":443}]}`},
++		{"empty object", `{}`},
++		{"empty outbounds", `{"outbounds":[]}`},
++		{"empty array", `[]`},
++		{"unrelated array", `[{"foo":"bar"}]`},
++		{"invalid json", `{"outbounds":[{"protocol":"vless"}]`},
++		{"html", `<html><body>login</body></html>`},
++		{"share link", "vless://88888888-4444-4444-4444-121212121212@example.com:443?security=tls#n1"},
++		{"base64 share links", base64.StdEncoding.EncodeToString([]byte("vless://88888888-4444-4444-4444-121212121212@example.com:443?security=tls#n1"))},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			proxies, matched, err := ConvertsXrayJSON([]byte(tc.input))
++			assert.False(t, matched)
++			assert.Nil(t, proxies)
++			assert.NoError(t, err)
++		})
++	}
++}
++
++func TestConvertsXrayJSONProtocolsAndDefaults(t *testing.T) {
++	input := `[
++		{
++			"remarks": "VLESS Reality?serverDescription=ignore-me",
++			"outbounds": [{
++				"tag": "proxy",
++				"protocol": "vless",
++				"settings": {
++					"vnext": [{
++						"address": "vless.example.com",
++						"port": 443,
++						"users": [{
++							"id": "88888888-4444-4444-4444-121212121212",
++							"flow": "XTLS-RPRX-VISION",
++							"encryption": ""
++						}]
++					}]
++				},
++				"streamSettings": {
++					"network": "raw",
++					"security": "reality",
++					"realitySettings": {
++						"serverName": "cdn.example.com",
++						"publicKey": "old_key_should_lose_to_password_aaaaaaaaaaa",
++						"password": "ppQ9FwLrLIa0AOrp1WvcyiaQ37vg2WSy_CD4bIdiTUw",
++						"shortId": "6ba85179"
++					},
++					"sockopt": {"tcpFastOpen": true}
++				}
++			}]
++		},
++		{
++			"remarks": "VMess WS",
++			"outbounds": [{
++				"tag": "proxy",
++				"protocol": "vmess",
++				"settings": {
++					"address": "vmess.example.com",
++					"port": "8443",
++					"id": "88888888-4444-4444-4444-121212121212",
++					"security": "aes-128-gcm",
++					"experiments": "AuthenticatedLength|NoTerminationSignal"
++				},
++				"streamSettings": {
++					"method": "websocket",
++					"security": "tls",
++					"tlsSettings": {
++						"allowInsecure": false,
++						"alpn": ["http/1.1"]
++					},
++					"wsSettings": {
++						"path": "/ws?x=&ed=2048&eh=Sec-Custom-Proto",
++						"host": "ws.example.com",
++						"headers": {"host": "old.example.com", "X-Test": "ok"}
++					}
++				}
++			}]
++		},
++		{
++			"remarks": "Trojan gRPC",
++			"outbounds": [{
++				"tag": "proxy",
++				"protocol": "trojan",
++				"settings": {
++					"servers": [{"address": "trojan.example.com", "port": 443, "password": "secret"}]
++				},
++				"streamSettings": {
++					"network": "grpc",
++					"security": "tls",
++					"tlsSettings": {"serverName": "grpc.example.com"},
++					"grpcSettings": {"serviceName": "svc", "user_agent": "custom-ua"}
++				}
++			}]
++		},
++		{
++			"remarks": "SS AEAD",
++			"outbounds": [{
++				"tag": "proxy",
++				"protocol": "shadowsocks",
++				"settings": {
++					"servers": [{"address": "ss.example.com", "port": 8388, "method": "AEAD_CHACHA20_POLY1305", "password": "pw"}]
++				}
++			}]
++		},
++		{
++			"remarks": "SOCKS",
++			"outbounds": [{
++				"tag": "proxy",
++				"protocol": "socks",
++				"settings": {
++					"servers": [{"address": "socks.example.com", "port": 1080, "users": [{"user": "u", "pass": "p"}]}]
++				}
++			}]
++		},
++		{
++			"remarks": "HTTPS Proxy",
++			"outbounds": [{
++				"tag": "proxy",
++				"protocol": "http",
++				"settings": {
++					"servers": [{"address": "http.example.com", "port": 443, "users": [{"user": "u", "pass": "p"}]}],
++					"headers": {"X-Proxy": "yes"}
++				},
++				"streamSettings": {
++					"security": "tls",
++					"tlsSettings": {"serverName": "http.example.com"}
++				}
++			}]
++		},
++		{
++			"remarks": "Hysteria2",
++			"outbounds": [{
++				"tag": "proxy",
++				"protocol": "hysteria",
++				"settings": {"version": 2, "address": "hy2.example.com", "port": 443},
++				"streamSettings": {
++					"network": "hysteria",
++					"security": "tls",
++					"tlsSettings": {"serverName": "hy2.example.com", "alpn": ["h3"]},
++					"hysteriaSettings": {"auth": "hy2-secret"},
++					"finalmask": {
++						"quicParams": {
++							"congestion": "brutal",
++							"brutalUp": "50 Mbps",
++							"brutalDown": "200 Mbps"
++						}
++					}
++				}
++			}]
++		},
++		{
++			"remarks": "VMess mKCP",
++			"outbounds": [{
++				"tag": "proxy",
++				"protocol": "vmess",
++				"settings": {"address": "[::1]", "port": 9000, "id": "88888888-4444-4444-4444-121212121212"},
++				"streamSettings": {
++					"network": "mkcp",
++					"kcpSettings": {
++						"mtu": 1350,
++						"tti": 20,
++						"uplinkCapacity": 5,
++						"downlinkCapacity": 20,
++						"congestion": true,
++						"seed": "s",
++						"header": {"type": "srtp"}
++					}
++				}
++			}]
++		}
++	]`
++
++	proxies := parseAllXrayProxies(t, "\xef\xbb\xbf"+input)
++	require.Len(t, proxies, 8)
++
++	// VLESS Reality: password wins, MLKEM768=true, client-fingerprint=random, tfo=true.
++	vl := proxies[0]
++	assert.Equal(t, "VLESS Reality", vl["name"])
++	assert.Equal(t, "vless", vl["type"])
++	assert.Equal(t, "tcp", vl["network"])
++	assert.Equal(t, "none", vl["encryption"])
++	assert.Equal(t, "xtls-rprx-vision", vl["flow"])
++	assert.Equal(t, "random", vl["client-fingerprint"])
++	assert.Equal(t, true, vl["tfo"])
++	assert.Equal(t, map[string]any{
++		"public-key":             "ppQ9FwLrLIa0AOrp1WvcyiaQ37vg2WSy_CD4bIdiTUw",
++		"short-id":               "6ba85179",
++		"support-x25519mlkem768": true,
++	}, vl["reality-opts"])
++
++	// VMess WS: flat settings, method wins over network, ?x= preserved, Host deduped, SNI fallback from ws host.
++	vm := proxies[1]
++	assert.Equal(t, "vmess", vm["type"])
++	assert.Equal(t, 8443, vm["port"])
++	assert.Equal(t, true, vm["authenticated-length"])
++	assert.Equal(t, "ws.example.com", vm["servername"])
++	assert.Equal(t, "random", vm["client-fingerprint"])
++	assert.Equal(t, false, vm["skip-cert-verify"])
++	assert.Equal(t, map[string]any{
++		"path":                   "/ws?x=",
++		"headers":                map[string]string{"Host": "ws.example.com", "X-Test": "ok"},
++		"max-early-data":         2048,
++		"early-data-header-name": "Sec-Custom-Proto",
++	}, vm["ws-opts"])
++
++	// Trojan gRPC.
++	tr := proxies[2]
++	assert.Equal(t, "trojan", tr["type"])
++	assert.Equal(t, "grpc", tr["network"])
++	assert.Equal(t, "grpc.example.com", tr["sni"])
++	assert.Equal(t, map[string]any{
++		"grpc-service-name": "svc",
++		"grpc-user-agent":   "custom-ua",
++	}, tr["grpc-opts"])
++
++	// SS AEAD alias.
++	ss := proxies[3]
++	assert.Equal(t, "ss", ss["type"])
++	assert.Equal(t, "chacha20-ietf-poly1305", ss["cipher"])
++
++	// SOCKS5 & HTTP.
++	assert.Equal(t, "socks5", proxies[4]["type"])
++	assert.Equal(t, true, proxies[4]["udp"])
++	assert.Equal(t, "http", proxies[5]["type"])
++	assert.Equal(t, true, proxies[5]["tls"])
++	assert.Equal(t, map[string]string{"X-Proxy": "yes"}, proxies[5]["headers"])
++
++	// Hysteria2.
++	hy := proxies[6]
++	assert.Equal(t, "hysteria2", hy["type"])
++	assert.Equal(t, "50 Mbps", hy["up"])
++	assert.Equal(t, "200 Mbps", hy["down"])
++	assert.Equal(t, "hy2-secret", hy["password"])
++
++	// VMess mKCP with bracketed IPv6 stripped.
++	kcp := proxies[7]
++	assert.Equal(t, "::1", kcp["server"])
++	assert.Equal(t, "mkcp", kcp["network"])
++	assert.Equal(t, map[string]any{
++		"mtu":               1350,
++		"tti":               20,
++		"uplink-capacity":   5,
++		"downlink-capacity": 20,
++		"congestion":        true,
++		"seed":              "s",
++		"header":            "srtp",
++	}, kcp["mkcp-opts"])
++}
++
++func TestConvertsXrayJSONXHTTPDownloadOverridesAndAliases(t *testing.T) {
++	pin := strings.Repeat("AB:", 31) + "AB"
++	input := `{
++		"remarks": "XHTTP Split",
++		"outbounds": [{
++			"tag": "proxy",
++			"protocol": "vless",
++			"settings": {"address": "up.example.com", "port": 443, "id": "88888888-4444-4444-4444-121212121212"},
++			"streamSettings": {
++				"network": "splithttp",
++				"security": "reality",
++				"realitySettings": {
++					"serverName": "up.example.com",
++					"password": "ppQ9FwLrLIa0AOrp1WvcyiaQ37vg2WSy_CD4bIdiTUw",
++					"shortId": "0102"
++				},
++				"splithttpSettings": {
++					"path": "/up",
++					"mode": "packet-up",
++					"extra": {
++						"uplinkHttpMethod": "PUT",
++						"seqIDPlacement": "query",
++						"seqIDKey": "seq_id",
++						"h2Params": {"maxReceiveBufferPerStream": 1024},
++						"scMaxEachPostBytes": 1000000,
++						"downloadSettings": {
++							"address": "down.example.com",
++							"port": "8443",
++							"security": "tls",
++							"tlsSettings": {
++								"serverName": "down.example.com",
++								"fingerprint": "firefox",
++								"allowInsecure": false,
++								"verifyPeerCertByName": "down.example.com",
++								"pinnedPeerCertSha256": "` + pin + `",
++								"echConfigList": "AQI="
++							},
++							"splithttpSettings": {
++								"path": "/down",
++								"headers": {"X-Outer": "1"},
++								"extra": {
++									"headers": {"X-Inner": "2"},
++									"h2Params": {"maxReceiveBufferPerStream": 0},
++									"xmux": {"maxConnections": "2-4"}
++								}
++							}
++						}
++					}
++				}
++			}
++		}]
++	}`
++
++	proxies := parseAllXrayProxies(t, input)
++	require.Len(t, proxies, 1)
++	xo := proxies[0]["xhttp-opts"].(map[string]any)
++	assert.Equal(t, "PUT", xo["uplink-http-method"])
++	assert.Equal(t, "query", xo["seq-placement"])
++	assert.Equal(t, "seq_id", xo["seq-key"])
++	assert.Equal(t, "1000000", xo["sc-max-each-post-bytes"])
++	assert.Equal(t, 1024, xo["max-receive-buffer-per-stream"])
++
++	ds := xo["download-settings"].(map[string]any)
++	assert.Equal(t, true, ds["tls"])
++	assert.Equal(t, map[string]any{"public-key": ""}, ds["reality-opts"], "must block parent REALITY inheritance")
++	assert.Equal(t, false, ds["skip-cert-verify"])
++	assert.Equal(t, "down.example.com", ds["servername"])
++	assert.Equal(t, "firefox", ds["client-fingerprint"])
++	assert.Equal(t, "down.example.com", ds["name-cert-verify"])
++	assert.Equal(t, pin, ds["fingerprint"])
++	assert.Equal(t, map[string]any{"enable": true, "config": "AQI="}, ds["ech-opts"])
++	assert.Equal(t, 0, ds["max-receive-buffer-per-stream"])
++	assert.Equal(t, map[string]any{"X-Inner": "2"}, ds["headers"])
++	assert.Equal(t, map[string]any{"max-connections": "2-4"}, ds["reuse-settings"])
++}
++
++func TestConvertsXrayJSONXHTTPDownloadRealityAndNone(t *testing.T) {
++	input := `[
++		{
++			"remarks": "DL Reality",
++			"outbounds": [{
++				"tag": "proxy",
++				"protocol": "vless",
++				"settings": {"address": "up.example.com", "port": 443, "id": "88888888-4444-4444-4444-121212121212"},
++				"streamSettings": {
++					"network": "xhttp",
++					"security": "tls",
++					"tlsSettings": {"serverName": "up.example.com", "allowInsecure": true},
++					"xhttpSettings": {
++						"mode": "stream-up",
++						"downloadSettings": {
++							"address": "dl.example.com",
++							"port": 443,
++							"security": "reality",
++							"realitySettings": {
++								"serverName": "dl.example.com",
++								"fingerprint": "safari",
++								"password": "ppQ9FwLrLIa0AOrp1WvcyiaQ37vg2WSy_CD4bIdiTUw",
++								"shortId": "aa"
++							}
++						}
++					}
++				}
++			}]
++		},
++		{
++			"remarks": "DL None Over Reality",
++			"outbounds": [{
++				"tag": "proxy",
++				"protocol": "vless",
++				"settings": {"address": "up.example.com", "port": 443, "id": "88888888-4444-4444-4444-121212121212"},
++				"streamSettings": {
++					"network": "xhttp",
++					"security": "reality",
++					"realitySettings": {
++						"serverName": "up.example.com",
++						"publicKey": "ppQ9FwLrLIa0AOrp1WvcyiaQ37vg2WSy_CD4bIdiTUw"
++					},
++					"xhttpSettings": {
++						"downloadSettings": {
++							"address": "plain.example.com",
++							"port": 80,
++							"security": "none",
++							"tlsSettings": {"allowInsecure": true, "serverName": "ignored.example.com"}
++						}
++					}
++				}
++			}]
++		}
++	]`
++
++	proxies := parseAllXrayProxies(t, input)
++	require.Len(t, proxies, 2)
++
++	dlReality := proxies[0]["xhttp-opts"].(map[string]any)["download-settings"].(map[string]any)
++	assert.Equal(t, "dl.example.com", dlReality["servername"])
++	assert.Equal(t, "safari", dlReality["client-fingerprint"])
++	assert.Equal(t, map[string]any{
++		"public-key":             "ppQ9FwLrLIa0AOrp1WvcyiaQ37vg2WSy_CD4bIdiTUw",
++		"short-id":               "aa",
++		"support-x25519mlkem768": true,
++	}, dlReality["reality-opts"])
++
++	dlNone := proxies[1]["xhttp-opts"].(map[string]any)["download-settings"].(map[string]any)
++	assert.Equal(t, false, dlNone["tls"])
++	assert.Equal(t, map[string]any{"public-key": ""}, dlNone["reality-opts"])
++	assert.NotContains(t, dlNone, "skip-cert-verify")
++	assert.NotContains(t, dlNone, "servername")
++}
++
++func TestConvertsXrayJSONSelectionDedupAndUniqueNames(t *testing.T) {
++	input := `[
++		{
++			"remarks": "DE",
++			"routing": {
++				"rules": [{"type": "field", "network": "tcp,udp", "balancerTag": "bal"}],
++				"balancers": [{"tag": "bal", "selector": ["de-"]}]
++			},
++			"outbounds": [
++				{"tag": "relay-only", "protocol": "vless", "settings": {"address": "relay.example.com", "port": 443, "id": "11111111-1111-1111-1111-111111111111"}},
++				{"tag": "de-direct", "protocol": "vless", "settings": {"address": "de.example.com", "port": 443, "id": "22222222-2222-2222-2222-222222222222"}},
++				{"tag": "de-via", "protocol": "vless", "settings": {"address": "de.example.com", "port": 443, "id": "22222222-2222-2222-2222-222222222222"}, "streamSettings": {"sockopt": {"dialerProxy": "relay-only"}}},
++				{"tag": "direct", "protocol": "freedom"}
++			]
++		},
++		{
++			"remarks": "DE",
++			"outbounds": [
++				{"tag": "proxy", "protocol": "vless", "settings": {"address": "de2.example.com", "port": 443, "id": "33333333-3333-3333-3333-333333333333"}}
++			]
++		}
++	]`
++
++	proxies := parseAllXrayProxies(t, input)
++	require.Len(t, proxies, 2)
++	assert.Equal(t, "DE", proxies[0]["name"])
++	assert.Equal(t, "de.example.com", proxies[0]["server"])
++	assert.Equal(t, "DE-01", proxies[1]["name"])
++	assert.Equal(t, "de2.example.com", proxies[1]["server"])
++}
++
++func TestConvertsXrayJSONBase64AndPlaceholders(t *testing.T) {
++	placeholder := `{"remarks":"Subscription expired","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"address":"0.0.0.0","port":443,"id":"88888888-4444-4444-4444-121212121212"}}]}`
++	b64 := base64.StdEncoding.EncodeToString([]byte(placeholder))
++
++	proxies, matched, err := ConvertsXrayJSON([]byte(b64))
++	assert.True(t, matched)
++	assert.Nil(t, proxies)
++	require.Error(t, err)
++	assert.Contains(t, err.Error(), "placeholder entries (0.0.0.0 / 127.0.0.1:1080)")
++	assert.Contains(t, err.Error(), "Subscription expired")
++
++	valid := `{"remarks":"Good","outbounds":[{"tag":"proxy","protocol":"vless","settings":{"address":"ok.example.com","port":443,"id":"88888888-4444-4444-4444-121212121212"}}]}`
++	parsed := parseAllXrayProxies(t, base64.RawURLEncoding.EncodeToString([]byte(valid)))
++	require.Len(t, parsed, 1)
++	assert.Equal(t, "Good", parsed[0]["name"])
++}
++
++func TestConvertsXrayJSONSkipsUnsupportedWithoutLeakingSecrets(t *testing.T) {
++	sub := log.Subscribe()
++	defer log.UnSubscribe(sub)
++
++	secretUUID := "SUPER-SECRET-UUID-1234"
++	secretPass := "SUPER-SECRET-PASS-5678"
++	secretPQV := "SUPER-SECRET-PQV-9999"
++
++	input := `{
++		"outbounds": [
++			{"tag": "grpc-multi", "protocol": "vless", "settings": {"address": "a.example.com", "port": 443, "id": "` + secretUUID + `"}, "streamSettings": {"network": "grpc", "grpcSettings": {"serviceName": "s", "multiMode": true}}},
++			{"tag": "reality-pqv", "protocol": "vless", "settings": {"address": "b.example.com", "port": 443, "id": "` + secretUUID + `"}, "streamSettings": {"security": "reality", "realitySettings": {"publicKey": "ppQ9FwLrLIa0AOrp1WvcyiaQ37vg2WSy_CD4bIdiTUw", "mldsa65Verify": "` + secretPQV + `"}}},
++			{"tag": "finalmask-frag", "protocol": "vless", "settings": {"address": "c.example.com", "port": 443, "id": "88888888-4444-4444-4444-121212121212"}, "streamSettings": {"finalmask": {"tcp": [{"type": "fragment"}]}}},
++			{"tag": "finalmask-salamander", "protocol": "vless", "settings": {"address": "c2.example.com", "port": 443, "id": "` + secretUUID + `"}, "streamSettings": {"finalmask": {"udp": [{"type": "salamander"}]}}},
++			{"tag": "bad-ss", "protocol": "shadowsocks", "settings": {"servers": [{"address": "d.example.com", "port": 8388, "method": "chacha20-poly1305", "password": "` + secretPass + `"}]}},
++			{"tag": "stream-one-dl", "protocol": "vless", "settings": {"address": "e.example.com", "port": 443, "id": "` + secretUUID + `"}, "streamSettings": {"network": "xhttp", "xhttpSettings": {"mode": "stream-one", "downloadSettings": {"port": 8443}}}},
++			{"tag": "crlf-header", "protocol": "vless", "settings": {"address": "f.example.com", "port": 443, "id": "` + secretUUID + `"}, "streamSettings": {"network": "ws", "wsSettings": {"headers": {"X-Bad": "a\r\nb"}}}},
++			{"tag": "good", "protocol": "vless", "settings": {"address": "good.example.com", "port": 443, "id": "88888888-4444-4444-4444-121212121212"}}
++		]
++	}`
++
++	proxies := parseAllXrayProxies(t, input)
++	require.Len(t, proxies, 2)
++	assert.Equal(t, "finalmask-frag", proxies[0]["name"])
++	assert.NotContains(t, proxies[0], "finalmask")
++	assert.Equal(t, "good", proxies[1]["name"])
++
++	var logs []string
++	timer := time.NewTimer(200 * time.Millisecond)
++	defer timer.Stop()
++	for {
++		select {
++		case ev := <-sub:
++			logs = append(logs, ev.Payload)
++		case <-timer.C:
++			joined := strings.Join(logs, "\n")
++			assert.Contains(t, joined, "grpc-multi")
++			assert.Contains(t, joined, "reality-pqv")
++			assert.Contains(t, joined, "finalmask-frag")
++			assert.Contains(t, joined, "not applied")
++			assert.Contains(t, joined, "finalmask-salamander")
++			assert.NotContains(t, joined, secretUUID)
++			assert.NotContains(t, joined, secretPass)
++			assert.NotContains(t, joined, secretPQV)
++			return
++		}
++	}
++}
++
++func TestConvertsXrayJSONPanelRegressions(t *testing.T) {
++	t.Run("alpn string and ws header host fallback", func(t *testing.T) {
++		input := `{
++			"remarks": "Marzban",
++			"outbounds": [{
++				"tag": "proxy",
++				"protocol": "vless",
++				"settings": {"address": "ws.example.net", "port": 443, "id": "88888888-4444-4444-4444-121212121212"},
++				"streamSettings": {
++					"network": "ws",
++					"security": "tls",
++					"tlsSettings": {"alpn": "h2, http/1.1"},
++					"wsSettings": {"path": "/ws", "host": "", "headers": {"Host": "hdr-host.example.net"}}
++				}
++			}]
++		}`
++		proxies := parseAllXrayProxies(t, input)
++		require.Len(t, proxies, 1)
++		assert.Equal(t, []string{"h2", "http/1.1"}, proxies[0]["alpn"])
++		assert.Equal(t, "hdr-host.example.net", proxies[0]["servername"])
++	})
++
++	t.Run("remnawave direct-only routing keeps all injected proxies", func(t *testing.T) {
++		input := `{
++			"routing": {"rules": [{"type": "field", "protocol": ["bittorrent"], "outboundTag": "direct"}]},
++			"outbounds": [
++				{"tag": "proxy", "protocol": "vless", "settings": {"address": "one.example.net", "port": 443, "id": "88888888-4444-4444-4444-121212121212"}},
++				{"tag": "proxy-2", "protocol": "vless", "settings": {"address": "two.example.net", "port": 443, "id": "88888888-4444-4444-4444-121212121212"}},
++				{"tag": "direct", "protocol": "freedom"},
++				{"tag": "block", "protocol": "blackhole"}
++			]
++		}`
++		proxies := parseAllXrayProxies(t, input)
++		require.Len(t, proxies, 2)
++		assert.Equal(t, "proxy", proxies[0]["name"])
++		assert.Equal(t, "proxy-2", proxies[1]["name"])
++	})
++
++	t.Run("3x-ui 127.0.0.1:1080 status node rejected as placeholder", func(t *testing.T) {
++		input := `{
++			"remarks": "Expired",
++			"outbounds": [
++				{"tag": "proxy", "protocol": "socks", "settings": {"address": "127.0.0.1", "port": 1080}},
++				{"tag": "direct", "protocol": "freedom"}
++			]
++		}`
++		proxies, matched, err := ConvertsXrayJSON([]byte(input))
++		assert.True(t, matched)
++		assert.Nil(t, proxies)
++		require.Error(t, err)
++		assert.Contains(t, err.Error(), "placeholder entries")
++		assert.Contains(t, err.Error(), "Expired")
++	})
++
++	t.Run("downloadSettings finalmask fragment warns and connects", func(t *testing.T) {
++		input := `{
++			"remarks": "DL Frag",
++			"outbounds": [{
++				"tag": "proxy",
++				"protocol": "vless",
++				"settings": {"address": "up.example.net", "port": 443, "id": "88888888-4444-4444-4444-121212121212"},
++				"streamSettings": {
++					"network": "xhttp",
++					"security": "tls",
++					"tlsSettings": {"serverName": "up.example.net"},
++					"xhttpSettings": {
++						"downloadSettings": {
++							"address": "dl.example.net",
++							"port": 443,
++							"finalmask": {"tcp": [{"type": "fragment"}]}
++						}
++					}
++				}
++			}]
++		}`
++		proxies := parseAllXrayProxies(t, input)
++		require.Len(t, proxies, 1)
++		ds := proxies[0]["xhttp-opts"].(map[string]any)["download-settings"].(map[string]any)
++		assert.Equal(t, "dl.example.net", ds["server"])
++		assert.NotContains(t, ds, "finalmask")
++	})
++}
