@@ -31,12 +31,17 @@ features.
 - **DNS and transport stability:** DoQ dial coalescing and stream-ownership
   tracking, immediate DoT socket close on cancellation, DHCP DNS retry and error
   recovery fixes, `LookupIP4P` IPv4 panic and Teredo fixes, atomic Fake-IP
-  persistence, SOCKS5 UDP slice-bound and `407` HTTP proxy fixes, serialized
-  WireGuard reloads, local socket-exhaustion retry stops, XHTTP/REALITY updates,
-  controller HTTP hardening, and `custom-certificates` config support.
+  persistence, SOCKS5 handshake `REP` and UDP slice-bound checks, gRPC (`gun`)
+  per-stream cancellation on close, `407` HTTP proxy fixes, serialized
+  WireGuard reloads, local socket-exhaustion retry stops, XHTTP/REALITY/uTLS
+  updates (padding defaults, `packet-up` `GetBody` replay, WebSocket ALPS,
+  `DynamicRecordSizingDisabled`, current browser User-Agents and fallback
+  headers), controller HTTP/WebSocket hardening, and `custom-certificates`
+  config support.
 - **Providers, health checks, routing, and updaters:** deduplicated and capped
-  health probes with failing-node checks before group refreshes, `url-test` /
-  `fallback` and extra-filter fixes, jittered provider refreshes and smarter
+  health probes with synchronized proxy snapshots and failing-node checks before
+  group refreshes, `url-test` / `fallback` / unexpected-status / `unified-delay`
+  and extra-filter fixes, jittered provider refreshes and smarter
   backoff, sniffer zero-byte EOF handling, custom GeoDAT / `GeoIP.dat` compatibility, HTTP `2xx`
   checks on UI and initial geodata downloads, and resilient GEO update loops.
 - **Added capabilities:** Lightweight `GET /connections/count` API, SOCKS5
@@ -115,6 +120,14 @@ clear disabled-feature errors rather than confusing decode failures:
 
 ## Added functionality
 
+- **Xray JSON subscriptions:** proxy providers accept a single Xray config or
+  an array of configs, either as plain JSON or encoded in Base64. The importer
+  uses Xray routing rules and balancers to select proxy outbounds. Mihomo's
+  own rules still control traffic. The provider's `User-Agent` stays unchanged,
+  so the subscription server must already return Xray JSON for this to apply.
+  If `dialerProxy` or `proxySettings.tag` points to a missing outbound,
+  `blackhole`, or `block`, the provider warns and skips the node. Otherwise
+  it drops the relay reference and connects to the proxy directly.
 - **Lightweight connection-count API (`GET /connections/count`):** returns
   `{"count":N}` without building or serializing a snapshot of every open
   connection as `GET /connections` does, reducing allocation and CPU overhead
@@ -171,12 +184,18 @@ clear disabled-feature errors rather than confusing decode failures:
 - **Fallback selection:** if the saved proxy is absent after a provider refresh,
   the group uses its first alive proxy and preserves the saved selection for
   when that proxy returns.
-- **Dial-failure health checks:** when dial failures trigger a health check in
+- **Dial-failure health checks and proxy snapshots:** when dial failures trigger a health check in
   `url-test`, `fallback`, or `load-balance` (keeping `fallback` and
   `load-balance` UDP handling unchanged), the group probes the failing node first
   through the shared deduplicated probe controller (global cap `20`) and only
   refreshes that group's remaining filtered members if the failing node stays
-  dead.
+  dead. `HealthCheck.proxies` updates are guarded by `hc.mu` and snapshotted
+  once per check round (upstream PR #3239).
+- **URLTest status and `unified-delay` handling:** unexpected final HTTP status
+  codes return zero delay and an error while marking only that URL unhealthy
+  (upstream PR #3648). With `unified-delay`, a failed or timed-out second
+  `HEAD` keeps the elapsed time of the first `HEAD` instead of stretching the
+  recorded delay to the timeout (upstream PR #3623).
 - **Provider refreshes and retries:** An overdue provider refresh runs once at
   startup without delay. Scheduled proxy- and rule-provider refreshes (including
   non-overdue startup waits) and tripled failure backoff delays add `0%`–`5%`
@@ -202,8 +221,10 @@ clear disabled-feature errors rather than confusing decode failures:
   after matcher compilation, and concurrent cold GeoIP/GeoSite loads are
   capped at two.
 - **XHTTP compatibility:** corrected path/query handling, default padding and
-  selected `sc-*` values for zero ranges, and import of numeric/string ranges
-  and download XMUX settings from `extra`.
+  selected `sc-*` values for zero ranges, Xray defaults (`queryInHeader`,
+  `x_padding`, `X-Padding`, `repeat-x`) for omitted `x-padding-obfs-mode` fields
+  on both client and server (upstream PRs #3645 and #3647), and import of
+  numeric/string ranges and download XMUX settings from `extra`.
 - **Xray `raw` share links:** share-link conversion normalizes Xray's `raw`
   transport to `tcp` in `vless://`, `vmess://` (both AEAD URIs and legacy
   base64 JSON), and `trojan://`, enabling `headerType=http` handling on `raw`
@@ -215,7 +236,13 @@ clear disabled-feature errors rather than confusing decode failures:
   REALITY certificate check in the client. The uTLS ML-DSA patch covers the
   standard TLS 1.3 `CertificateVerify` message.
 - **Controller behavior:** `/memory` reports actual usage from the first message.
-  Individual proxy delay tests stop when their API request is cancelled.
+  Individual proxy delay tests stop when their API request is cancelled, parse
+  `timeout` as a signed 32-bit integer (matching group delay tests, upstream PR
+  #3622), and return `504` only when `ctx` expired without a valid delay result
+  (upstream PR #3623). Streaming WebSocket endpoints (`/connections`,
+  `/connections/count`, `/traffic`, `/memory`, `/logs`) read client frames after
+  hijack, answer `Ping`, ignore `Pong`, acknowledge `Close`, serialize writes,
+  and bound control replies and count snapshots to 5 seconds (upstream PR #3624).
   Request headers and TLS handshakes have a 15-second timeout, idle keep-alive
   connections close after 2 minutes, and the header-size limit is 256 KiB.
   Active requests and streaming responses have no overall read/write timeout.
@@ -234,9 +261,20 @@ clear disabled-feature errors rather than confusing decode failures:
 - **Connection retries:** local socket resource exhaustion stops repeated dial
   attempts instead of immediately retrying the same resource failure.
 - **HTTP/2 memory use:** the request-body scratch-buffer limit is 32 KiB per
-  sending stream. This is not a limit on request size or connection throughput.
-  Closed client connections stop their idle and health-check timers, avoiding
-  retention of connection buffers until those timers fire.
+  sending stream (this is not a limit on request size or connection throughput).
+  Channel-specific patches in `patches/http/stable/` (`http v0.1.8`) cover both
+  `h2_bundle.go` and `http2/transport.go` and stop closed-connection idle and
+  health-check timers; `patches/http/alpha/` (`http v0.2.1`) covers the unified
+  `internal/http2/transport.go` client and stops its health-check timer on
+  exit (idle timer management moved to `Transport.pool`).
+- **SOCKS5 client checks:** `socks5.ClientHandshake` rejects non-zero `REP`
+  reply codes with `socks5.Error(rep)` before reading the bound address
+  (upstream PR #3673), and UDP decoding uses only the received bytes (`b[:n]`)
+  to prevent negative lengths or stale buffer reads.
+- **gRPC (`gun`) stream cancellation:** each stream derives a cancelable
+  context from the transport context and cancels it on `RoundTrip` error or
+  `Conn.Close()` so pending requests before response headers do not leak until
+  transport shutdown (upstream PR #3212).
 - **MRS loading:** binary readers reuse small buffers, and zstd decoding runs
   synchronously to reduce temporary allocations while loading rule providers.
   The binary format and loaded rule representation are unchanged.
@@ -255,7 +293,22 @@ clear disabled-feature errors rather than confusing decode failures:
 - **XHTTP HTTP/2 dial coalescing:** Concurrent cold or stalled HTTP/2 dials
   for XHTTP transports share one leading attempt per address with TCP-progress
   and backup-dial timers, so `reuse-settings` `max-connections` bounds
-  underlying sockets as well as transports.
+  underlying sockets as well as transports. `packet-up` body requests also set
+  `request.GetBody` so `net/http` can retry `REFUSED_STREAM` rejections against
+  servers with low `MAX_CONCURRENT_STREAMS`.
+- **Browser User-Agents and fallback headers:** `transport/xhttp/browser.go`
+  tracks Chrome and Firefox two-week release cycles (Xray-core PR #7725) and
+  fixes the missing space before `Edg/` in `MSEdgeUA`; `common/convert/util.go`
+  reuses those generated User-Agents instead of the legacy static Chrome 5–70
+  list. REALITY and JLS client fallbacks send browser navigation headers via
+  `xhttp.TryDefaultHeadersWith(..., "nav")` instead of bare uTLS labels such as
+  `Chrome`.
+- **uTLS WebSocket ALPS and record sizing:** `BuildWebsocketHandshakeState`
+  drops both HTTP/2 ALPS extension codepoints when WebSocket forces HTTP/1.1
+  (Xray-core PR #7539), keeping ECH outer ClientHellos intact. uTLS client
+  constructors (including REALITY and JLS) set
+  `DynamicRecordSizingDisabled = true` for application data (Xray-core PR #7661;
+  handshake timeout and unconditional `close_notify` handling are unchanged).
 - **Updated uTLS browser fingerprints:** `chrome` selects `HelloChrome_159`
   from five IDs (155, 156, 157, 158, 159) that share a Chrome 155-based
   ClientHello with `trust_anchors`. `edge` selects `HelloEdge_158` from two IDs
@@ -321,7 +374,10 @@ This is an unofficial distribution, not an official MetaCubeX release.
   [curl-impersonate](https://github.com/lexiforest/curl-impersonate),
   [Chrome Root Store](https://chromium.googlesource.com/chromium/src/+/refs/tags/155.0.8059.40/net/data/ssl/chrome_root_store/root_store.textproto),
   and [BoringSSL](https://github.com/google/boringssl/blob/a365138ac60f38b64bfc608b493e0f879845cb88/ssl/handshake_client.c#L530).
-- Other references include [Xray-core](https://github.com/XTLS/Xray-core/blob/v26.11.9/core/core.go),
+- Other references include [Xray-core](https://github.com/XTLS/Xray-core/blob/v26.11.9/core/core.go)
+  (and PRs [#7539](https://github.com/XTLS/Xray-core/pull/7539),
+  [#7661](https://github.com/XTLS/Xray-core/pull/7661),
+  [#7725](https://github.com/XTLS/Xray-core/pull/7725)),
   [Xray REALITY docs](https://github.com/XTLS/Xray-docs-next/blob/main/docs/en/config/transports/reality.md),
   [MetaCubeX/go](https://github.com/MetaCubeX/go), and
   [MetaCubeX LoongArch ABI 1](https://github.com/MetaCubeX/loongarch64-golang).
