@@ -33,11 +33,12 @@ features.
   recovery fixes, `LookupIP4P` IPv4 panic and Teredo fixes, atomic Fake-IP
   persistence, SOCKS5 handshake `REP` and UDP slice-bound checks, gRPC (`gun`)
   per-stream cancellation on close, `407` HTTP proxy fixes, serialized
-  WireGuard reloads, local socket-exhaustion retry stops, XHTTP/REALITY/uTLS
-  updates (padding defaults, `packet-up` `GetBody` replay, WebSocket ALPS,
-  `DynamicRecordSizingDisabled`, current browser User-Agents and fallback
-  headers), controller HTTP/WebSocket hardening, and `custom-certificates`
-  config support.
+  WireGuard reloads, local socket-exhaustion retry stops,
+  XHTTP/REALITY/uTLS/Vision updates (padding defaults, `packet-up` `GetBody`
+  replay, default-on REALITY `X25519MLKEM768`, Vision
+  concurrency/record-boundary/direct-read fixes, `DynamicRecordSizingDisabled`,
+  fallback headers, and legacy `convert` User-Agent replacement on Alpha),
+  controller HTTP/WebSocket hardening, and `custom-certificates` config support.
 - **Providers, health checks, routing, and updaters:** deduplicated and capped
   health probes with synchronized proxy snapshots and failing-node checks before
   group refreshes, `url-test` / `fallback` / unexpected-status / `unified-delay`
@@ -230,12 +231,25 @@ clear disabled-feature errors rather than confusing decode failures:
   base64 JSON), and `trojan://`, enabling `headerType=http` handling on `raw`
   `vless://` and `vmess://` links while leaving omitted `trojan://` `network`
   fields unset.
-- **REALITY version advertisement:** The client advertises `26.11.9` instead of
+- **REALITY defaults and version advertisement:** `support-x25519mlkem768` uses
+  `*bool` and defaults to `true` when omitted in YAML or share links (explicit
+  `false` still disables it for legacy servers; `downloadSettings` and Xray JSON
+  import already set `true`). The client advertises `26.11.9` instead of
   `1.8.2` for server-side `minVer` checks. It verifies REALITY certificates using
   Ed25519/HMAC-SHA512. Xray's optional `mldsa65Verify` would require a separate
   REALITY certificate check in the client. The uTLS ML-DSA patch covers the
   standard TLS 1.3 `CertificateVerify` message.
-- **Controller behavior:** `/memory` reports actual usage from the first message.
+- **VLESS Vision:** read/write and TLS filter state are synchronized, `Close`
+  coordinates with `beginDirect()`, and `listener/sing_vless` `FrontHeadroom` is
+  race-free (upstream PR #3386, Vision commit). Direct switching emits
+  `commandPaddingDirect` only at complete inner TLS 1.3 application-data
+  record boundaries (upstream PR #3578, adapting Xray-core PR #7452), and outer
+  TLS direct reads are wrapped to avoid misreading a leading raw `0x15` byte as
+  a TLS alert (read side of upstream PR #3696).
+- **Controller behavior:** `/memory` reports actual usage from the first message
+  (channel variants live under `patches/mihomo/alpha/` and
+  `patches/mihomo/stable/` to stay compatible with upstream Alpha's `LocalClient`
+  commits `1b9d959`/`59d8e46`).
   Individual proxy delay tests stop when their API request is cancelled, parse
   `timeout` as a signed 32-bit integer (matching group delay tests, upstream PR
   #3622), and return `504` only when `ctx` expired without a valid delay result
@@ -271,6 +285,11 @@ clear disabled-feature errors rather than confusing decode failures:
   reply codes with `socks5.Error(rep)` before reading the bound address
   (upstream PR #3673), and UDP decoding uses only the received bytes (`b[:n]`)
   to prevent negative lengths or stale buffer reads.
+- **DoQ connection handling:** concurrent cold dials coalesce and stream
+  ownership prevents errors on retired connections from evicting their
+  replacement. On Alpha, `patches/mihomo/alpha/0042` is rebased onto upstream
+  PR #3741 (`449589c`), keeping upstream's cancellation handling intact;
+  `patches/mihomo/stable/0042` keeps the `v1.19.36` variant.
 - **gRPC (`gun`) stream cancellation:** each stream derives a cancelable
   context from the transport context and cancels it on `RoundTrip` error or
   `Conn.Close()` so pending requests before response headers do not leak until
@@ -296,17 +315,20 @@ clear disabled-feature errors rather than confusing decode failures:
   underlying sockets as well as transports. `packet-up` body requests also set
   `request.GetBody` so `net/http` can retry `REFUSED_STREAM` rejections against
   servers with low `MAX_CONCURRENT_STREAMS`.
-- **Browser User-Agents and fallback headers:** `transport/xhttp/browser.go`
-  tracks Chrome and Firefox two-week release cycles (Xray-core PR #7725) and
-  fixes the missing space before `Edg/` in `MSEdgeUA`; `common/convert/util.go`
-  reuses those generated User-Agents instead of the legacy static Chrome 5–70
-  list. REALITY and JLS client fallbacks send browser navigation headers via
+- **Browser User-Agents and fallback headers:** on Alpha, upstream PR #3725
+  (`fb6f531e28`, adapting Xray-core PR #7725) tracks Chrome and Firefox two-week
+  release cycles and fixes the missing space before `Edg/` in `MSEdgeUA`, and
+  `patches/mihomo/alpha/0067b-replace-legacy-user-agents.patch` keeps reusing
+  those generated User-Agents in `common/convert/util.go` instead of the legacy
+  static Chrome 5–70 list (the original `0067` patch is in `patches/disabled/`).
+  REALITY and JLS client fallbacks send browser navigation headers via
   `xhttp.TryDefaultHeadersWith(..., "nav")` instead of bare uTLS labels such as
   `Chrome`.
-- **uTLS WebSocket ALPS and record sizing:** `BuildWebsocketHandshakeState`
-  drops both HTTP/2 ALPS extension codepoints when WebSocket forces HTTP/1.1
-  (Xray-core PR #7539), keeping ECH outer ClientHellos intact. uTLS client
-  constructors (including REALITY and JLS) set
+- **uTLS WebSocket ALPS and record sizing:** on Alpha, upstream PR #3724
+  (`80aa9083e2`, adapting Xray-core PR #7539) drops both HTTP/2 ALPS extension
+  codepoints in `BuildWebsocketHandshakeState` when WebSocket forces HTTP/1.1,
+  keeping ECH outer ClientHellos intact (the original `0064` patch is in
+  `patches/disabled/`). uTLS client constructors (including REALITY and JLS) set
   `DynamicRecordSizingDisabled = true` for application data (Xray-core PR #7661;
   handshake timeout and unconditional `close_notify` handling are unchanged).
 - **Updated uTLS browser fingerprints:** `chrome` selects `HelloChrome_159`
@@ -375,7 +397,8 @@ This is an unofficial distribution, not an official MetaCubeX release.
   [Chrome Root Store](https://chromium.googlesource.com/chromium/src/+/refs/tags/155.0.8059.40/net/data/ssl/chrome_root_store/root_store.textproto),
   and [BoringSSL](https://github.com/google/boringssl/blob/a365138ac60f38b64bfc608b493e0f879845cb88/ssl/handshake_client.c#L530).
 - Other references include [Xray-core](https://github.com/XTLS/Xray-core/blob/v26.11.9/core/core.go)
-  (and PRs [#7539](https://github.com/XTLS/Xray-core/pull/7539),
+  (and PRs [#7452](https://github.com/XTLS/Xray-core/pull/7452),
+  [#7539](https://github.com/XTLS/Xray-core/pull/7539),
   [#7661](https://github.com/XTLS/Xray-core/pull/7661),
   [#7725](https://github.com/XTLS/Xray-core/pull/7725)),
   [Xray REALITY docs](https://github.com/XTLS/Xray-docs-next/blob/main/docs/en/config/transports/reality.md),

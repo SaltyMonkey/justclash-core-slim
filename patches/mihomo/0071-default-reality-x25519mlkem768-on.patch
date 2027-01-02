@@ -1,0 +1,110 @@
+Enable X25519MLKEM768 by default for REALITY outbounds
+
+Change RealityOptions.SupportX25519MLKEM768 from bool to *bool so an
+omitted support-x25519mlkem768 option defaults to true while an explicit
+false still disables X25519MLKEM768 for legacy servers.
+
+Current Xray REALITY servers reject ClientHellos that strip
+X25519MLKEM768 (XTLS/REALITY 8cdf7bf9). Share-link conversion keeps
+omitting the key when absent, so vless:// and vmess:// links without an
+explicit parameter now also default to true.
+diff --git a/adapter/outbound/reality.go b/adapter/outbound/reality.go
+index 70c7bc7..2ddb2ca 100644
+--- a/adapter/outbound/reality.go
++++ b/adapter/outbound/reality.go
+@@ -14,13 +14,13 @@ type RealityOptions struct {
+ 	PublicKey string `proxy:"public-key"`
+ 	ShortID   string `proxy:"short-id,omitempty"`
+ 
+-	SupportX25519MLKEM768 bool `proxy:"support-x25519mlkem768,omitempty"`
++	SupportX25519MLKEM768 *bool `proxy:"support-x25519mlkem768,omitempty"`
+ }
+ 
+ func (o RealityOptions) Parse() (*tlsC.RealityConfig, error) {
+ 	if o.PublicKey != "" {
+ 		config := new(tlsC.RealityConfig)
+-		config.SupportX25519MLKEM768 = o.SupportX25519MLKEM768
++		config.SupportX25519MLKEM768 = o.SupportX25519MLKEM768 == nil || *o.SupportX25519MLKEM768
+ 
+ 		const x25519ScalarSize = 32
+ 		publicKey, err := base64.RawURLEncoding.DecodeString(o.PublicKey)
+diff --git a/adapter/outbound/reality_test.go b/adapter/outbound/reality_test.go
+new file mode 100644
+index 0000000..b17e725
+--- /dev/null
++++ b/adapter/outbound/reality_test.go
+@@ -0,0 +1,50 @@
++package outbound
++
++import (
++	"testing"
++
++	"github.com/metacubex/mihomo/common/structure"
++)
++
++const realityMLKEMTestKey = "Z84J2IelR9ch3k8VtlVhhs5ycBUlXA7wHBWcBrjqnAw"
++
++func TestRealityMLKEMDefault(t *testing.T) {
++	decoder := structure.NewDecoder(structure.Option{
++		TagName:          "proxy",
++		WeaklyTypedInput: true,
++		KeyReplacer:      structure.DefaultKeyReplacer,
++	})
++	cases := []struct {
++		name  string
++		value any
++		want  bool
++	}{
++		{name: "absent", value: nil, want: true},
++		{name: "true", value: true, want: true},
++		{name: "false", value: false, want: false},
++	}
++	for _, tc := range cases {
++		t.Run(tc.name, func(t *testing.T) {
++			opts := map[string]any{"public-key": realityMLKEMTestKey}
++			if tc.value != nil {
++				opts["support-x25519mlkem768"] = tc.value
++			}
++			var option struct {
++				Node     RealityOptions  `proxy:"reality-opts,omitempty"`
++				Download *RealityOptions `proxy:"download,omitempty"`
++			}
++			if err := decoder.Decode(map[string]any{"reality-opts": opts, "download": opts}, &option); err != nil {
++				t.Fatalf("decode: %v", err)
++			}
++			for _, o := range []RealityOptions{option.Node, *option.Download} {
++				cfg, err := o.Parse()
++				if err != nil {
++					t.Fatalf("parse: %v", err)
++				}
++				if cfg.SupportX25519MLKEM768 != tc.want {
++					t.Fatalf("SupportX25519MLKEM768 = %v, want %v", cfg.SupportX25519MLKEM768, tc.want)
++				}
++			}
++		})
++	}
++}
+diff --git a/listener/inbound/vless_test.go b/listener/inbound/vless_test.go
+index d83df33..456f316 100644
+--- a/listener/inbound/vless_test.go
++++ b/listener/inbound/vless_test.go
+@@ -373,7 +373,8 @@ func TestInboundVless_Reality(t *testing.T) {
+ 	})
+ 	t.Run("X25519MLKEM768", func(t *testing.T) {
+ 		outboundOptions := outboundOptions
+-		outboundOptions.RealityOpts.SupportX25519MLKEM768 = true
++		enabled := true
++		outboundOptions.RealityOpts.SupportX25519MLKEM768 = &enabled
+ 		testInboundVless(t, inboundOptions, outboundOptions)
+ 		t.Run("xtls-rprx-vision", func(t *testing.T) {
+ 			outboundOptions := outboundOptions
+@@ -407,7 +408,8 @@ func TestInboundVless_Reality_Grpc(t *testing.T) {
+ 	testInboundVless(t, inboundOptions, outboundOptions)
+ 	t.Run("X25519MLKEM768", func(t *testing.T) {
+ 		outboundOptions := outboundOptions
+-		outboundOptions.RealityOpts.SupportX25519MLKEM768 = true
++		enabled := true
++		outboundOptions.RealityOpts.SupportX25519MLKEM768 = &enabled
+ 		testInboundVless(t, inboundOptions, outboundOptions)
+ 	})
+ }

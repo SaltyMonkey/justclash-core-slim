@@ -1,0 +1,1617 @@
+Synchronize Vision state, align direct writes on TLS records, and guard direct reads
+
+Combine the Vision parts of three open upstream MetaCubeX/mihomo PRs:
+- PR #3386 (commit 1/3, without CI workflow changes): serialize Read/Write
+  independently, guard FilterTLS with filterMu, publish read/write modes
+  atomically after flushing, coordinate Close with beginDirect(), and make
+  listener/sing_vless FrontHeadroom race-free. (AnyTLS and TUIC commits
+  from #3386 are not included here.)
+- PR #3578 (adapting XTLS/Xray-core#7452): track inner TLS record
+  boundaries across writes and ReshapeBuffer chunks under filterMu so
+  commandPaddingDirect is emitted only at the end of a complete TLS 1.3
+  application data record; keep handshake/CCS flights padded and exit
+  padding via commandPaddingEnd on invalid inner streams.
+- PR #3696 (read side only): wrap outer TLS readers in directFrameReader
+  when entering commandPaddingDirect so tls.Conn.Read does not misread a
+  leading 0x15 raw byte from a peer that switched mid-record as a TLS
+  alert. Scoped to TLS outer connections (isTLSOuter) and guarded against
+  empty slices; guardDirectWrite is omitted because #3578 switches only on
+  record boundaries.
+
+Fixes buffer release on error when directTail is split from buffer, and
+sets nextMode = modeDirect only after beginDirect and control-frame write
+succeed. Updates #3386/#3578 tests to use valid TLS 1.3 records and
+modePadding/modeStream/modeDirect assertions, and renames #3578's test
+file to record_test.go.
+
+https://github.com/MetaCubeX/mihomo/pull/3386
+https://github.com/MetaCubeX/mihomo/pull/3578
+https://github.com/MetaCubeX/mihomo/pull/3696
+diff --git a/listener/sing_vless/service.go b/listener/sing_vless/service.go
+index 5e3e288..71a983f 100644
+--- a/listener/sing_vless/service.go
++++ b/listener/sing_vless/service.go
+@@ -185,9 +185,8 @@ func (c *serverConn) WriteBuffer(buffer *buf.Buffer) error {
+ }
+ 
+ func (c *serverConn) FrontHeadroom() int {
+-	if c.responseWritten {
+-		return 0
+-	}
++	// Buffer allocators may query headroom concurrently with the first write.
++	// Reserving the two-byte response header unconditionally is safe in both states.
+ 	return 2
+ }
+ 
+diff --git a/listener/sing_vless/vision_test.go b/listener/sing_vless/vision_test.go
+new file mode 100644
+index 0000000..e2fa39c
+--- /dev/null
++++ b/listener/sing_vless/vision_test.go
+@@ -0,0 +1,47 @@
++package sing_vless
++
++import (
++	"io"
++	"net"
++	"testing"
++	"time"
++
++	N "github.com/metacubex/mihomo/common/net"
++	"github.com/metacubex/mihomo/transport/vless/encryption"
++	"github.com/metacubex/mihomo/transport/vless/vision"
++
++	"github.com/gofrs/uuid/v5"
++	"github.com/stretchr/testify/require"
++)
++
++func TestVisionResponseHeadroomConcurrent(t *testing.T) {
++	left, right := net.Pipe()
++	defer left.Close()
++	defer right.Close()
++	require.NoError(t, left.SetDeadline(time.Now().Add(5*time.Second)))
++	require.NoError(t, right.SetDeadline(time.Now().Add(5*time.Second)))
++	response := &serverConn{ExtendedConn: N.NewExtendedConn(left)}
++	conn, err := vision.NewConn(response, encryption.NewCommonConn(left, false), uuid.Nil)
++	require.NoError(t, err)
++	defer conn.Close()
++	written := make(chan error, 1)
++	go func() {
++		_, err := conn.Write([]byte("response"))
++		written <- err
++	}()
++	// Buffer allocation can inspect the wrapper chain while the first response
++	// is being written. Keep that write pending until observation has finished.
++	for i := 0; i < 1000; i++ {
++		N.CalculateFrontHeadroom(conn)
++	}
++	drained := make(chan struct{})
++	go func() { defer close(drained); _, _ = io.Copy(io.Discard, right) }()
++	select {
++	case err := <-written:
++		require.NoError(t, err)
++	case <-time.After(5 * time.Second):
++		t.Fatal("response write did not complete")
++	}
++	require.NoError(t, conn.Close())
++	<-drained
++}
+diff --git a/transport/vless/vision/conn.go b/transport/vless/vision/conn.go
+index a4d236c..a9b6a7d 100644
+--- a/transport/vless/vision/conn.go
++++ b/transport/vless/vision/conn.go
+@@ -7,6 +7,8 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"net"
++	"sync"
++	"sync/atomic"
+ 	"unsafe"
+ 
+ 	"github.com/metacubex/mihomo/common/buf"
+@@ -20,6 +22,12 @@ var (
+ 	_ N.ExtendedConn = (*Conn)(nil)
+ )
+ 
++const (
++	modePadding uint32 = iota
++	modeStream
++	modeDirect
++)
++
+ type Conn struct {
+ 	net.Conn // should be *vless.Conn
+ 	N.ExtendedReader
+@@ -27,31 +35,57 @@ type Conn struct {
+ 	userUUID uuid.UUID
+ 
+ 	// [*tls.Conn] or other tls-like [net.Conn]'s internal variables
+-	netConn  net.Conn      // tlsConn.NetConn()
+-	input    *bytes.Reader // &tlsConn.input or nil
+-	rawInput *bytes.Buffer // &tlsConn.rawInput or nil
+-
+-	packetsToFilter            int
+-	isTLS                      bool
+-	isTLS12orAbove             bool
+-	enableXTLS                 bool
+-	cipher                     uint16
+-	remainingServerHello       uint16
+-	readRemainingBuffer        *buf.Buffer
+-	readRemainingContent       int
+-	readRemainingPadding       int
+-	readProcess                bool
+-	readFilterUUID             bool
+-	readLastCommand            byte
+-	writeFilterApplicationData bool
+-	writeDirect                bool
+-	writeOnceUserUUID          []byte
++	netConn    net.Conn      // tlsConn.NetConn()
++	input      *bytes.Reader // &tlsConn.input or nil
++	rawInput   *bytes.Buffer // &tlsConn.rawInput or nil
++	isTLSOuter bool
++
++	// Serialize each direction independently. Neither lock is needed by Close
++	// or by the metadata methods used by sing's buffer allocation/unwrapping.
++	readMu  sync.Mutex
++	writeMu sync.Mutex
++
++	// FilterTLS is called by both directions. Its state and the writer's
++	// padding/record-boundary decisions must be read/written coherently.
++	filterMu sync.Mutex
++
++	// Publish completed transitions without exposing direction-owned fields.
++	readMode      atomic.Uint32
++	writeMode     atomic.Uint32
++	handshakeDone atomic.Bool
++	closed        atomic.Bool
++
++	// Once either peer begins a direct transition, Close must not send a TLS
++	// close_notify. Coordinate this decision with transitions, not blocking I/O.
++	closeMu   sync.Mutex
++	direct    bool
++	closeOnce sync.Once
++	closeErr  error
++
++	packetsToFilter      int
++	isTLS                bool
++	isTLS12orAbove       bool
++	enableXTLS           bool
++	cipher               uint16
++	remainingServerHello uint16
++	readRemainingBuffer  *buf.Buffer
++	readRemainingContent int
++	readRemainingPadding int
++	readFilterUUID       bool
++	readLastCommand      byte
++	writeRecords         tlsRecordBoundary
++	writeOnceUserUUID    []byte
+ }
+ 
+ func (vc *Conn) Read(b []byte) (int, error) {
+-	if vc.readProcess {
++	vc.readMu.Lock()
++	defer vc.readMu.Unlock()
++	if vc.closed.Load() {
++		return 0, net.ErrClosed
++	}
++	if vc.readMode.Load() == modePadding {
+ 		buffer := buf.With(b)
+-		err := vc.ReadBuffer(buffer)
++		err := vc.readBuffer(buffer)
+ 		if unsafe.SliceData(buffer.Bytes()) != unsafe.SliceData(b) { // buffer.Bytes() not at the beginning of b
+ 			copy(b, buffer.Bytes())
+ 		}
+@@ -61,6 +95,16 @@ func (vc *Conn) Read(b []byte) (int, error) {
+ }
+ 
+ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
++	vc.readMu.Lock()
++	defer vc.readMu.Unlock()
++	if vc.closed.Load() {
++		return net.ErrClosed
++	}
++	return vc.readBuffer(buffer)
++}
++
++// readBuffer is also used recursively while readMu is held.
++func (vc *Conn) readBuffer(buffer *buf.Buffer) error {
+ 	if vc.readRemainingBuffer != nil {
+ 		_, err := buffer.ReadOnceFrom(vc.readRemainingBuffer)
+ 		if vc.readRemainingBuffer.IsEmpty() {
+@@ -88,7 +132,7 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
+ 		vc.readRemainingContent -= n
+ 		vc.FilterTLS(readBuffer.Bytes())
+ 		if vc.readRemainingBuffer != nil {
+-			innerErr := vc.ReadBuffer(buffer) // back to top but not losing err
++			innerErr := vc.readBuffer(buffer) // back to top but not losing err
+ 			if err != nil {
+ 				err = innerErr
+ 			}
+@@ -102,7 +146,7 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
+ 		}
+ 		vc.readRemainingPadding -= int(n)
+ 	}
+-	if vc.readProcess {
++	if vc.readMode.Load() == modePadding {
+ 		switch vc.readLastCommand {
+ 		case commandPaddingContinue:
+ 			//if vc.isTLS || vc.packetsToFilter > 0 {
+@@ -132,13 +176,19 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
+ 			vc.readRemainingPadding = int(binary.BigEndian.Uint16(header[3:]))
+ 			vc.readRemainingContent = int(binary.BigEndian.Uint16(header[1:]))
+ 			vc.readLastCommand = header[0]
++			if vc.readLastCommand == commandPaddingDirect {
++				if err := vc.beginDirect(); err != nil {
++					return err
++				}
++				vc.guardDirectRead()
++			}
+ 			log.Debugln("XTLS Vision read padding: command=%d, payloadLen=%d, paddingLen=%d",
+ 				vc.readLastCommand, vc.readRemainingContent, vc.readRemainingPadding)
+-			return vc.ReadBuffer(buffer)
++			return vc.readBuffer(buffer)
+ 			//}
+ 		case commandPaddingEnd:
+-			vc.readProcess = false
+-			return vc.ReadBuffer(buffer)
++			vc.readMode.Store(modeStream)
++			return vc.readBuffer(buffer)
+ 		case commandPaddingDirect:
+ 			needReturn := false
+ 			if vc.input != nil {
+@@ -170,8 +220,8 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
+ 				}
+ 			}
+ 			if vc.input == nil && vc.rawInput == nil {
+-				vc.readProcess = false
+ 				vc.ExtendedReader = N.NewExtendedReader(vc.netConn)
++				vc.readMode.Store(modeDirect)
+ 				log.Debugln("XTLS Vision direct read start")
+ 			}
+ 			if needReturn {
+@@ -187,85 +237,128 @@ func (vc *Conn) ReadBuffer(buffer *buf.Buffer) error {
+ }
+ 
+ func (vc *Conn) Write(p []byte) (int, error) {
+-	if vc.writeFilterApplicationData {
++	if vc.writeMode.Load() == modePadding {
+ 		return N.WriteBuffer(vc, buf.As(p))
+ 	}
++	vc.writeMu.Lock()
++	defer vc.writeMu.Unlock()
++	if vc.closed.Load() {
++		return 0, net.ErrClosed
++	}
+ 	return vc.ExtendedWriter.Write(p)
+ }
+ 
+ func (vc *Conn) WriteBuffer(buffer *buf.Buffer) (err error) {
+-	if vc.writeFilterApplicationData {
++	vc.writeMu.Lock()
++	defer vc.writeMu.Unlock()
++	if vc.closed.Load() {
++		buffer.Release()
++		return net.ErrClosed
++	}
++	if vc.writeMode.Load() == modePadding {
++		nextMode := modePadding
++		// Do not let an unwrapped writer overtake the remaining buffers from
++		// this call after its first buffer carries the direct command.
++		defer func() { vc.writeMode.Store(nextMode) }()
+ 		if buffer.IsEmpty() {
+ 			ApplyPadding(buffer, commandPaddingContinue, &vc.writeOnceUserUUID, true) // we do a long padding to hide vless header
+-			return vc.ExtendedWriter.WriteBuffer(buffer)
++			err = vc.ExtendedWriter.WriteBuffer(buffer)
++			if err == nil {
++				vc.handshakeDone.Store(true)
++			}
++			return err
+ 		}
+ 
+ 		vc.FilterTLS(buffer.Bytes())
++		vc.filterMu.Lock()
++		allowDirect := vc.isTLS && vc.enableXTLS
++		vc.filterMu.Unlock()
+ 		buffers := vc.ReshapeBuffer(buffer)
+ 		applyPadding := true
+ 		for i, buffer := range buffers {
+ 			command := commandPaddingContinue
++			var directTail *buf.Buffer
+ 			if applyPadding {
+-				if vc.isTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)) {
+-					command = commandPaddingEnd
+-					if vc.enableXTLS {
+-						command = commandPaddingDirect
+-						vc.writeDirect = true
+-					}
+-					vc.writeFilterApplicationData = false
++				vc.filterMu.Lock()
++				cutAt := 0
++				if vc.isTLS {
++					cutAt = vc.writeRecords.consume(buffer.Bytes(), &allowDirect)
++				}
++				switch {
++				case cutAt > 0:
++					command = commandPaddingDirect
+ 					applyPadding = false
+-				} else if !vc.isTLS12orAbove && vc.packetsToFilter <= 1 {
++					if cutAt < buffer.Len() {
++						directTail = buffer
++						buffer = takeBufferPrefix(buffer, cutAt, N.NewReadWaitOptions(nil, vc))
++					}
++				case vc.isTLS && vc.enableXTLS && vc.writeRecords.invalid,
++					vc.isTLS && !vc.enableXTLS && buffer.Len() > 6 && bytes.Equal(tlsApplicationDataStart, buffer.To(3)),
++					!vc.isTLS12orAbove && vc.packetsToFilter <= 1:
+ 					command = commandPaddingEnd
+-					vc.writeFilterApplicationData = false
++					nextMode = modeStream
+ 					applyPadding = false
+ 				}
+-				ApplyPadding(buffer, command, &vc.writeOnceUserUUID, vc.isTLS)
++				paddingTLS := vc.isTLS
++				vc.filterMu.Unlock()
++				if command == commandPaddingDirect {
++					if err = vc.beginDirect(); err != nil {
++						if directTail != nil {
++							buffer.Release()
++						}
++						buf.ReleaseMulti(buffers[i:])
++						return err
++					}
++				}
++				ApplyPadding(buffer, command, &vc.writeOnceUserUUID, paddingTLS)
+ 			}
+ 
+ 			err = vc.ExtendedWriter.WriteBuffer(buffer)
+ 			if err != nil {
+-				buf.ReleaseMulti(buffers[i:]) // release unwritten buffers
++				if directTail != nil {
++					directTail.Release()
++				}
++				buf.ReleaseMulti(buffers[i+1:]) // release unwritten buffers
+ 				return
+ 			}
++			vc.handshakeDone.Store(true)
+ 			if command == commandPaddingDirect {
+ 				vc.ExtendedWriter = N.NewExtendedWriter(vc.netConn)
++				nextMode = modeDirect
+ 				log.Debugln("XTLS Vision direct write start")
+ 				//time.Sleep(5 * time.Millisecond)
++				if directTail != nil {
++					err = vc.ExtendedWriter.WriteBuffer(directTail)
++					if err != nil {
++						buf.ReleaseMulti(buffers[i+1:])
++						return
++					}
++				}
+ 			}
+ 		}
+ 		return err
+ 	}
+-	/*if vc.writeDirect {
+-		log.Debugln("XTLS Vision Direct write, payloadLen=%d", buffer.Len())
+-	}*/
+ 	return vc.ExtendedWriter.WriteBuffer(buffer)
+ }
+ 
+ func (vc *Conn) FrontHeadroom() int {
+-	fontHeadroom := PaddingHeaderLen - uuid.Size
+-	if vc.readFilterUUID || vc.writeOnceUserUUID != nil {
+-		fontHeadroom = PaddingHeaderLen
+-	}
+-	if vc.writeFilterApplicationData { // The writer may be replaced, add the required value for vc.netConn
+-		if abs := N.CalculateFrontHeadroom(vc.netConn) - N.CalculateFrontHeadroom(vc.Conn); abs > 0 {
+-			fontHeadroom += abs
+-		}
++	if vc.writeMode.Load() != modePadding {
++		return 0
+ 	}
+-	return fontHeadroom
++	// Reserve the first frame's UUID and the possible direct writer's headroom
++	// even if the write mode changes between allocation and WriteBuffer.
++	return PaddingHeaderLen + N.CalculateFrontHeadroom(vc.netConn)
+ }
+ 
+ func (vc *Conn) RearHeadroom() int {
+-	rearHeadroom := 500 + 900
+-	if vc.writeFilterApplicationData { // The writer may be replaced, add the required value for vc.netConn
+-		if abs := N.CalculateRearHeadroom(vc.netConn) - N.CalculateRearHeadroom(vc.Conn); abs > 0 {
+-			rearHeadroom += abs
+-		}
++	if vc.writeMode.Load() != modePadding {
++		return 0
+ 	}
+-	return rearHeadroom
++	return 500 + 900 + N.CalculateRearHeadroom(vc.netConn)
+ }
+ 
+ func (vc *Conn) NeedHandshake() bool {
+-	return vc.writeOnceUserUUID != nil
++	return !vc.handshakeDone.Load()
+ }
+ 
+ func (vc *Conn) NeedAdditionalReadDeadline() bool {
+@@ -273,39 +366,63 @@ func (vc *Conn) NeedAdditionalReadDeadline() bool {
+ }
+ 
+ func (vc *Conn) Upstream() any {
+-	if vc.writeDirect ||
+-		vc.readLastCommand == commandPaddingDirect {
++	if vc.writeMode.Load() == modeDirect || vc.readMode.Load() == modeDirect {
++		return vc.netConn
++	}
++	return vc.Conn
++}
++
++func (vc *Conn) UpstreamReader() any {
++	if vc.readMode.Load() == modeDirect {
++		return vc.netConn
++	}
++	return vc.Conn
++}
++
++func (vc *Conn) UpstreamWriter() any {
++	if vc.writeMode.Load() == modeDirect {
+ 		return vc.netConn
+ 	}
+ 	return vc.Conn
+ }
+ 
+ func (vc *Conn) ReaderPossiblyReplaceable() bool {
+-	return vc.readProcess
++	return vc.readMode.Load() == modePadding
+ }
+ 
+ func (vc *Conn) ReaderReplaceable() bool {
+-	if !vc.readProcess &&
+-		vc.readLastCommand == commandPaddingDirect {
+-		return true
+-	}
+-	return false
++	return vc.readMode.Load() == modeDirect
+ }
+ 
+ func (vc *Conn) WriterPossiblyReplaceable() bool {
+-	return vc.writeFilterApplicationData
++	return vc.writeMode.Load() == modePadding
+ }
+ 
+ func (vc *Conn) WriterReplaceable() bool {
+-	if vc.writeDirect {
+-		return true
++	return vc.writeMode.Load() == modeDirect
++}
++
++func (vc *Conn) beginDirect() error {
++	vc.closeMu.Lock()
++	defer vc.closeMu.Unlock()
++	if vc.closed.Load() {
++		return net.ErrClosed
+ 	}
+-	return false
++	vc.direct = true
++	return nil
+ }
+ 
+ func (vc *Conn) Close() error {
+-	if vc.ReaderReplaceable() || vc.WriterReplaceable() { // ignore send closeNotify alert in tls.Conn
+-		return vc.netConn.Close()
+-	}
+-	return vc.Conn.Close()
++	vc.closeOnce.Do(func() {
++		vc.closeMu.Lock()
++		vc.closed.Store(true)
++		direct := vc.direct
++		vc.closeMu.Unlock()
++		if direct { // ignore send closeNotify alert in tls.Conn
++			vc.closeErr = vc.netConn.Close()
++		} else {
++			vc.closeErr = vc.Conn.Close()
++		}
++	})
++	return vc.closeErr
+ }
+diff --git a/transport/vless/vision/conn_test.go b/transport/vless/vision/conn_test.go
+new file mode 100644
+index 0000000..ad8c687
+--- /dev/null
++++ b/transport/vless/vision/conn_test.go
+@@ -0,0 +1,379 @@
++package vision
++
++import (
++	"bytes"
++	"encoding/binary"
++	"fmt"
++	"io"
++	"net"
++	"runtime"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	N "github.com/metacubex/mihomo/common/net"
++	"github.com/metacubex/mihomo/transport/vless/encryption"
++
++	"github.com/gofrs/uuid/v5"
++	"github.com/stretchr/testify/require"
++)
++
++var testUUID = uuid.Must(uuid.FromString("b831381d-6324-4d53-ad4f-8cda48b30811"))
++
++func testVisionConn(t *testing.T, framed, direct net.Conn) *Conn {
++	t.Helper()
++	// CommonConn is one of the supported outer transports. The fixture uses
++	// its buffered-input layout without performing an encryption handshake.
++	conn, err := NewConn(framed, encryption.NewCommonConn(direct, false), testUUID)
++	require.NoError(t, err)
++	t.Cleanup(func() { _ = conn.Close() })
++	return conn
++}
++
++func testPipe(t *testing.T) (net.Conn, net.Conn) {
++	t.Helper()
++	a, b := net.Pipe()
++	deadline := time.Now().Add(10 * time.Second)
++	require.NoError(t, a.SetDeadline(deadline))
++	require.NoError(t, b.SetDeadline(deadline))
++	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
++	return a, b
++}
++
++func waitResult(t *testing.T, result <-chan error) {
++	t.Helper()
++	select {
++	case err := <-result:
++		require.NoError(t, err)
++	case <-time.After(5 * time.Second):
++		t.Fatal("I/O did not complete")
++	}
++}
++
++func observeConn(conn *Conn, stop <-chan struct{}, done chan<- struct{}) {
++	defer close(done)
++	for {
++		select {
++		case <-stop:
++			return
++		default:
++			conn.FrontHeadroom()
++			conn.RearHeadroom()
++			conn.NeedHandshake()
++			conn.Upstream()
++			conn.ReaderPossiblyReplaceable()
++			conn.ReaderReplaceable()
++			conn.WriterPossiblyReplaceable()
++			conn.WriterReplaceable()
++			N.CalculateFrontHeadroom(conn)
++			N.CalculateRearHeadroom(conn)
++			runtime.Gosched()
++		}
++	}
++}
++
++func TestConnDuplexMetadata(t *testing.T) {
++	a, b := testPipe(t)
++	left := testVisionConn(t, a, a)
++	right := testVisionConn(t, b, b)
++	stop := make(chan struct{})
++	for _, conn := range []*Conn{left, right} {
++		done := make(chan struct{})
++		go observeConn(conn, stop, done)
++		t.Cleanup(func() { <-done })
++	}
++	t.Cleanup(func() { close(stop) })
++	const count = 32
++	results := make(chan error, 4)
++	payload := func(i int, marker byte) []byte { return bytes.Repeat([]byte{marker}, 1000+i*997) }
++	for _, direction := range []struct {
++		writer, reader *Conn
++		marker         byte
++	}{{left, right, 0x41}, {right, left, 0x42}} {
++		direction := direction
++		go func() {
++			for i := 0; i < count; i++ {
++				data := payload(i, direction.marker)
++				if n, err := direction.writer.Write(data); err != nil {
++					results <- err
++					return
++				} else if n != len(data) {
++					results <- io.ErrShortWrite
++					return
++				}
++			}
++			results <- nil
++		}()
++		go func() {
++			for i := 0; i < count; i++ {
++				want := payload(i, direction.marker)
++				got := make([]byte, len(want))
++				if _, err := io.ReadFull(direction.reader, got); err != nil {
++					results <- err
++					return
++				}
++				if !bytes.Equal(want, got) {
++					results <- fmt.Errorf("payload %d was corrupted", i)
++					return
++				}
++			}
++			results <- nil
++		}()
++	}
++	for i := 0; i < 4; i++ {
++		waitResult(t, results)
++	}
++	require.False(t, left.NeedHandshake())
++	require.False(t, right.NeedHandshake())
++}
++
++func TestConnConcurrentReadersWriters(t *testing.T) {
++	a, b := testPipe(t)
++	writer := testVisionConn(t, a, a)
++	reader := testVisionConn(t, b, b)
++	const workers, count, size = 4, 32, 64
++	results := make(chan error, 2*workers)
++	var seenMu sync.Mutex
++	seen := make(map[uint32]bool)
++	for worker := 0; worker < workers; worker++ {
++		worker := worker
++		go func() {
++			for i := 0; i < count; i++ {
++				data := bytes.Repeat([]byte{0x41}, size)
++				binary.BigEndian.PutUint32(data, uint32(worker*count+i))
++				if _, err := writer.Write(data); err != nil {
++					results <- err
++					return
++				}
++			}
++			results <- nil
++		}()
++		go func() {
++			for i := 0; i < count; i++ {
++				data := make([]byte, size)
++				if _, err := io.ReadFull(reader, data); err != nil {
++					results <- err
++					return
++				}
++				id := binary.BigEndian.Uint32(data)
++				seenMu.Lock()
++				duplicate := seen[id]
++				seen[id] = true
++				seenMu.Unlock()
++				if duplicate || id >= workers*count || !bytes.Equal(data[4:], bytes.Repeat([]byte{0x41}, size-4)) {
++					results <- fmt.Errorf("interleaved or duplicate message %d", id)
++					return
++				}
++			}
++			results <- nil
++		}()
++	}
++	for i := 0; i < 2*workers; i++ {
++		waitResult(t, results)
++	}
++	require.Len(t, seen, workers*count)
++}
++
++func visionFrame(command byte, payload []byte) []byte {
++	frame := make([]byte, PaddingHeaderLen+len(payload))
++	copy(frame, testUUID.Bytes())
++	frame[16] = command
++	binary.BigEndian.PutUint16(frame[17:], uint16(len(payload)))
++	copy(frame[PaddingHeaderLen:], payload)
++	return frame
++}
++
++func TestConnDirectReadDrainsBuffers(t *testing.T) {
++	framed, framedPeer := testPipe(t)
++	direct, directPeer := testPipe(t)
++	conn := testVisionConn(t, framed, direct)
++	conn.input.Reset([]byte("input"))
++	_, _ = conn.rawInput.WriteString("raw")
++	results := make(chan error, 2)
++	go func() { _, err := framedPeer.Write(visionFrame(commandPaddingDirect, []byte("frame"))); results <- err }()
++	go func() { _, err := directPeer.Write([]byte("direct")); results <- err }()
++	for i, want := range []byte("frameinputraw") {
++		require.False(t, conn.ReaderReplaceable(), "buffered byte %d must still pass through Vision", i)
++		var data [1]byte
++		_, err := io.ReadFull(conn, data[:])
++		require.NoError(t, err)
++		require.Equal(t, want, data[0])
++	}
++	require.True(t, conn.ReaderReplaceable())
++	require.False(t, conn.WriterReplaceable())
++	require.Same(t, direct, N.UnwrapReader(conn))
++	require.Same(t, conn, N.UnwrapWriter(conn))
++	data := make([]byte, len("direct"))
++	_, err := io.ReadFull(conn, data)
++	require.NoError(t, err)
++	require.Equal(t, "direct", string(data))
++	for i := 0; i < 2; i++ {
++		waitResult(t, results)
++	}
++}
++
++func TestConnEmptyWriteHandshake(t *testing.T) {
++	a, _ := testPipe(t)
++	framed := &recordingConn{Conn: a}
++	conn := testVisionConn(t, framed, a)
++	require.True(t, conn.NeedHandshake())
++	n, err := conn.Write(nil)
++	require.NoError(t, err)
++	require.Zero(t, n)
++	require.False(t, conn.NeedHandshake())
++	first := bytes.Clone(framed.written.Bytes())
++	require.Equal(t, testUUID.Bytes(), first[:16])
++	require.Zero(t, binary.BigEndian.Uint16(first[17:]))
++	require.Len(t, first, PaddingHeaderLen+int(binary.BigEndian.Uint16(first[19:])))
++	_, err = conn.Write([]byte("second"))
++	require.NoError(t, err)
++	second := framed.written.Bytes()[len(first):]
++	require.Equal(t, commandPaddingContinue, second[0])
++	require.EqualValues(t, len("second"), binary.BigEndian.Uint16(second[1:]))
++	require.Equal(t, "second", string(second[5:5+len("second")]))
++}
++
++func TestConnCloseDuringBufferedDirectRead(t *testing.T) {
++	left, right := testPipe(t)
++	direct := &signaledConn{Conn: left, writeStarted: make(chan struct{})}
++	framed := &recordingConn{Conn: direct}
++	conn := testVisionConn(t, framed, direct)
++	written := make(chan error, 1)
++	go func() {
++		_, err := right.Write(visionFrame(commandPaddingDirect, []byte("pending")))
++		written <- err
++	}()
++	var first [1]byte
++	_, err := io.ReadFull(conn, first[:])
++	require.NoError(t, err)
++	require.Equal(t, byte('p'), first[0])
++	require.False(t, conn.ReaderReplaceable(), "payload still needs to be drained")
++	require.NoError(t, conn.Close())
++	require.EqualValues(t, 1, direct.closes.Load())
++	require.Zero(t, framed.closes.Load(), "peer already requested direct mode; do not send close_notify")
++	waitResult(t, written)
++}
++
++type recordingConn struct {
++	net.Conn
++	written bytes.Buffer // only accessed after the writing goroutine completes
++	closes  atomic.Int32
++}
++
++func (c *recordingConn) Write(p []byte) (int, error) { return c.written.Write(p) }
++func (c *recordingConn) Close() error                { c.closes.Add(1); return c.Conn.Close() }
++
++type signaledConn struct {
++	net.Conn
++	writeStarted chan struct{}
++	once         sync.Once
++	closes       atomic.Int32
++}
++
++func (c *signaledConn) Write(p []byte) (int, error) {
++	c.once.Do(func() { close(c.writeStarted) })
++	return c.Conn.Write(p)
++}
++func (c *signaledConn) Close() error { c.closes.Add(1); return c.Conn.Close() }
++
++func enableDirect(t *testing.T, conn *Conn) {
++	t.Helper()
++	// A TLS 1.3 ServerHello with a 32-byte session ID and AES-128-GCM.
++	hello := make([]byte, 87)
++	copy(hello, []byte{22, 3, 3, 0, 82, 2, 0, 0, 78, 3, 3})
++	hello[43] = 32
++	binary.BigEndian.PutUint16(hello[76:], 0x1301)
++	binary.BigEndian.PutUint16(hello[79:], 6)
++	copy(hello[81:], tls13SupportedVersions)
++	conn.FilterTLS(hello)
++}
++
++func TestConnDirectWritePublishesAfterFlush(t *testing.T) {
++	a, b := testPipe(t)
++	direct := &signaledConn{Conn: a, writeStarted: make(chan struct{})}
++	framed := &recordingConn{Conn: direct}
++	conn := testVisionConn(t, framed, direct)
++	enableDirect(t, conn)
++	firstRecord := testTLSRecord(23, 16000)
++	secondRecord := testTLSRecord(23, 8000)
++	data := concatBytes(firstRecord, secondRecord)
++	result := make(chan error, 1)
++	go func() { _, err := conn.Write(data); result <- err }()
++	select {
++	case <-direct.writeStarted:
++	case <-time.After(5 * time.Second):
++		t.Fatal("writer did not switch to direct transport")
++	}
++	// The control frame was written, but this Write still has directTail and
++	// remaining chunks to flush. An unwrapped writer must not overtake them.
++	require.False(t, conn.WriterReplaceable())
++	require.Same(t, conn, N.UnwrapWriter(conn))
++	// A blocked write must not prevent a simultaneous read from completing.
++	readResult := make(chan error, 1)
++	go func() { _, err := b.Write(visionFrame(commandPaddingContinue, []byte("duplex"))); readResult <- err }()
++	readData := make([]byte, len("duplex"))
++	_, err := io.ReadFull(conn, readData)
++	require.NoError(t, err)
++	require.Equal(t, "duplex", string(readData))
++	waitResult(t, readResult)
++	remaining := make([]byte, len(secondRecord))
++	_, err = io.ReadFull(b, remaining)
++	require.NoError(t, err)
++	waitResult(t, result)
++	require.True(t, conn.WriterReplaceable())
++	require.False(t, conn.ReaderReplaceable())
++	require.Same(t, direct, N.UnwrapWriter(conn))
++	wrapped, commands := unpackVisionWire(t, framed.written.Bytes()[16:])
++	require.Equal(t, commandPaddingDirect, commands[len(commands)-1])
++	require.Equal(t, firstRecord, wrapped)
++	require.Equal(t, secondRecord, remaining)
++}
++
++func TestConnCloseUnblocksIO(t *testing.T) {
++	for _, directMode := range []bool{false, true} {
++		name := "stream"
++		if directMode {
++			name = "direct transition"
++		}
++		t.Run(name, func(t *testing.T) {
++			a, _ := testPipe(t)
++			direct := &signaledConn{Conn: a, writeStarted: make(chan struct{})}
++			framed := &recordingConn{Conn: direct}
++			var carrier net.Conn = direct
++			if directMode {
++				carrier = framed
++			}
++			conn := testVisionConn(t, carrier, direct)
++			if directMode {
++				enableDirect(t, conn)
++			}
++			data := bytes.Repeat([]byte{0x41}, 3*xrayBufSize)
++			if directMode {
++				data = concatBytes(testTLSRecord(23, 16000), testTLSRecord(23, 8000))
++			}
++			writes, reads := make(chan error, 1), make(chan error, 1)
++			go func() { _, err := conn.Write(data); writes <- err }()
++			go func() { _, err := conn.Read(make([]byte, 1)); reads <- err }()
++			select {
++			case <-direct.writeStarted:
++			case <-time.After(5 * time.Second):
++				t.Fatal("write did not start")
++			}
++			closed := make(chan error, 1)
++			go func() { closed <- conn.Close() }()
++			waitResult(t, closed)
++			for _, result := range []<-chan error{writes, reads} {
++				select {
++				case err := <-result:
++					require.Error(t, err)
++				case <-time.After(5 * time.Second):
++					t.Fatal("Close left I/O blocked")
++				}
++			}
++			require.NoError(t, conn.Close())
++			require.EqualValues(t, 1, direct.closes.Load())
++			require.Zero(t, framed.closes.Load(), "direct shutdown must bypass the TLS wrapper")
++		})
++	}
++}
+diff --git a/transport/vless/vision/direct.go b/transport/vless/vision/direct.go
+new file mode 100644
+index 0000000..d0e3d21
+--- /dev/null
++++ b/transport/vless/vision/direct.go
+@@ -0,0 +1,36 @@
++package vision
++
++import (
++	"bytes"
++
++	N "github.com/metacubex/mihomo/common/net"
++)
++
++// After draining a record, tls.Conn.Read peeks at the next buffered byte and parses it as a TLS record
++// if it is 0x15 (alert). Behind the direct frame that byte already belongs to the raw inner stream,
++// so the frame must be consumed without letting tls.Conn drain its last record.
++type directFrameReader struct {
++	N.ExtendedReader
++	input *bytes.Reader
++}
++
++func (vc *Conn) guardDirectRead() {
++	if vc.readLastCommand == commandPaddingDirect && vc.isTLSOuter && vc.input != nil {
++		vc.ExtendedReader = &directFrameReader{vc.ExtendedReader, vc.input}
++	}
++}
++
++// Read lets tls.Conn decrypt a record by reading one byte and takes the rest from its input buffer.
++func (r *directFrameReader) Read(p []byte) (n int, err error) {
++	if len(p) == 0 {
++		return 0, nil
++	}
++	if r.input.Len() == 0 {
++		n, err = r.ExtendedReader.Read(p[:1])
++	}
++	if err == nil {
++		m, _ := r.input.Read(p[n:])
++		n += m
++	}
++	return
++}
+diff --git a/transport/vless/vision/direct_test.go b/transport/vless/vision/direct_test.go
+new file mode 100644
+index 0000000..32f7d35
+--- /dev/null
++++ b/transport/vless/vision/direct_test.go
+@@ -0,0 +1,228 @@
++package vision
++
++import (
++	"bytes"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/x509"
++	"encoding/binary"
++	"fmt"
++	"io"
++	"math/big"
++	"net"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/metacubex/mihomo/common/buf"
++
++	"github.com/gofrs/uuid/v5"
++	"github.com/metacubex/tls"
++	utls "github.com/metacubex/utls"
++)
++
++type wireConn struct {
++	net.Conn
++	mu       sync.Mutex
++	written  []byte
++	headroom int
++	left     int
++}
++
++func (c *wireConn) Write(p []byte) (int, error) {
++	c.mu.Lock()
++	c.written = append(c.written, p...)
++	c.mu.Unlock()
++	if c.headroom > 0 {
++		frame := make([]byte, 4+len(p))
++		binary.BigEndian.PutUint32(frame, uint32(len(p)))
++		copy(frame[4:], p)
++		_, err := c.Conn.Write(frame)
++		return len(p), err
++	}
++	return c.Conn.Write(p)
++}
++
++func (c *wireConn) WriteBuffer(buffer *buf.Buffer) error {
++	defer buffer.Release()
++	if c.headroom > 0 {
++		c.mu.Lock()
++		c.written = append(c.written, buffer.Bytes()...)
++		c.mu.Unlock()
++		size := buffer.Len()
++		binary.BigEndian.PutUint32(buffer.ExtendHeader(4), uint32(size))
++		buffer.Extend(16)
++		_, err := c.Conn.Write(buffer.To(4 + size))
++		return err
++	}
++	_, err := c.Write(buffer.Bytes())
++	return err
++}
++
++func (c *wireConn) Read(p []byte) (int, error) {
++	if c.headroom == 0 {
++		return c.Conn.Read(p)
++	}
++	if c.left == 0 {
++		var header [4]byte
++		if _, err := io.ReadFull(c.Conn, header[:]); err != nil {
++			return 0, err
++		}
++		c.left = int(binary.BigEndian.Uint32(header[:]))
++	}
++	if len(p) > c.left {
++		p = p[:c.left]
++	}
++	n, err := c.Conn.Read(p)
++	c.left -= n
++	return n, err
++}
++
++func (c *wireConn) ReadBuffer(buffer *buf.Buffer) error {
++	_, err := buffer.ReadOnceFrom(readerOnly{c})
++	return err
++}
++
++type readerOnly struct{ io.Reader }
++
++func (c *wireConn) FrontHeadroom() int { return c.headroom }
++
++func (c *wireConn) RearHeadroom() int { return c.headroom * 4 }
++
++func (c *wireConn) mark() {
++	c.mu.Lock()
++	c.written = nil
++	c.mu.Unlock()
++}
++
++func (c *wireConn) sent() []byte {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return append([]byte{}, c.written...)
++}
++
++type visionPair struct {
++	client, server         *Conn
++	clientWire, serverWire *wireConn
++}
++
++var directCert = newDirectCert()
++
++func newDirectCert() tls.Certificate {
++	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotAfter: time.Now().Add(time.Hour), DNSNames: []string{"t"}}
++	der, _ := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
++	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
++}
++
++func record(kind byte, body []byte) []byte {
++	header := []byte{kind, 3, 3, 0, 0}
++	binary.BigEndian.PutUint16(header[3:], uint16(len(body)))
++	return append(header, body...)
++}
++
++func newVisionPair(t *testing.T, listener net.Listener, headroom int) *visionPair {
++	raw, err := net.Dial("tcp", listener.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	accepted, err := listener.Accept()
++	if err != nil {
++		t.Fatal(err)
++	}
++	raw.(*net.TCPConn).SetLinger(0)
++	accepted.(*net.TCPConn).SetLinger(0)
++	t.Cleanup(func() { raw.Close(); accepted.Close() })
++	p := &visionPair{clientWire: &wireConn{Conn: raw, headroom: headroom}, serverWire: &wireConn{Conn: accepted, headroom: headroom}}
++	serverTLS := tls.Server(p.serverWire, &tls.Config{Certificates: []tls.Certificate{directCert}, MinVersion: tls.VersionTLS13, SessionTicketsDisabled: true})
++	clientTLS := utls.UClient(p.clientWire, &utls.Config{InsecureSkipVerify: true, ServerName: "t"}, utls.HelloChrome_Auto)
++	done := make(chan error, 1)
++	go func() { done <- serverTLS.Handshake() }()
++	if err = clientTLS.Handshake(); err != nil {
++		t.Fatal(err)
++	}
++	if err = <-done; err != nil {
++		t.Fatal(err)
++	}
++	id := uuid.Must(uuid.NewV4())
++	if p.client, err = NewConn(clientTLS, clientTLS, id); err != nil {
++		t.Fatal(err)
++	}
++	if p.server, err = NewConn(serverTLS, serverTLS, id); err != nil {
++		t.Fatal(err)
++	}
++	hello := make([]byte, 300)
++	hello[0] = tlsHandshakeTypeClientHello
++	exchange(t, p.client, p.server, record(0x16, hello))
++	hello = make([]byte, 118)
++	hello[0], hello[38] = tlsHandshakeTypeServerHello, 32
++	binary.BigEndian.PutUint16(hello[71:], 0x1301)
++	copy(hello[90:], tls13SupportedVersions)
++	exchange(t, p.server, p.client, record(0x16, hello))
++	return p
++}
++
++func exchange(t *testing.T, from, to *Conn, data []byte) {
++	if _, err := from.Write(data); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := io.ReadFull(to, make([]byte, len(data))); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func sendDirect(t *testing.T, from *Conn, content, raw []byte) {
++	buffer := buf.NewSize(from.FrontHeadroom() + len(content) + from.RearHeadroom())
++	buffer.Resize(from.FrontHeadroom(), 0)
++	buf.Must(buf.Error(buffer.Write(content)))
++	ApplyPadding(buffer, commandPaddingDirect, &from.writeOnceUserUUID, true)
++	if err := from.ExtendedWriter.WriteBuffer(buffer); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := from.netConn.Write(raw); err != nil {
++		t.Fatal(err)
++	}
++	time.Sleep(3 * time.Millisecond)
++}
++
++func TestDirectReadIgnoresRawAlertByte(t *testing.T) {
++	listener, _ := net.Listen("tcp", "127.0.0.1:0")
++	defer listener.Close()
++	for _, download := range []bool{true, false} {
++		for _, size := range []int{600, 4096} {
++			for _, first := range []byte{0x14, 0x15, 0x16, 0x17, 0x80} {
++				t.Run(fmt.Sprintf("download=%v/content=%d/first=%#x", download, size, first), func(t *testing.T) {
++					p := newVisionPair(t, listener, 0)
++					from, to, wire := p.client, p.server, p.serverWire
++					if download {
++						from, to, wire = p.server, p.client, p.clientWire
++					}
++					data := record(0x17, bytes.Repeat([]byte{0x99}, 8000))
++					data[size] = first
++					wire.mark()
++					sendDirect(t, from, data[:size], data[size:])
++					to.SetReadDeadline(time.Now().Add(2 * time.Second))
++					got := make([]byte, len(data))
++					if n, err := io.ReadFull(to, got); err != nil {
++						t.Fatalf("read %d of %d: %v", n, len(data), err)
++					}
++					if !bytes.Equal(got, data) {
++						t.Fatal("data changed")
++					}
++					if sent := wire.sent(); len(sent) > 0 {
++						t.Fatalf("reader wrote %d bytes to the raw connection: % x", len(sent), sent)
++					}
++				})
++			}
++		}
++	}
++}
++
++func TestDirectFrameReaderEmptySlice(t *testing.T) {
++	r := &directFrameReader{input: bytes.NewReader([]byte{0x42})}
++	n, err := r.Read(nil)
++	if n != 0 || err != nil {
++		t.Fatalf("empty read got (%d, %v), want (0, nil)", n, err)
++	}
++}
+diff --git a/transport/vless/vision/filter.go b/transport/vless/vision/filter.go
+index f5262e2..cd2c066 100644
+--- a/transport/vless/vision/filter.go
++++ b/transport/vless/vision/filter.go
+@@ -28,6 +28,9 @@ const (
+ )
+ 
+ func (vc *Conn) FilterTLS(buffer []byte) (index int) {
++	vc.filterMu.Lock()
++	defer vc.filterMu.Unlock()
++
+ 	if vc.packetsToFilter <= 0 {
+ 		return 0
+ 	}
+diff --git a/transport/vless/vision/padding.go b/transport/vless/vision/padding.go
+index 24afbd2..d8d69b7 100644
+--- a/transport/vless/vision/padding.go
++++ b/transport/vless/vision/padding.go
+@@ -58,10 +58,14 @@ func (vc *Conn) ReshapeBuffer(buffer *buf.Buffer) []*buf.Buffer {
+ 		if cutAt < 21 || cutAt > bufferLimit {
+ 			cutAt = xrayBufSize / 2
+ 		}
+-		buffer2 := options.NewBuffer() // ensure the new buffer can send used in vc.WriteBuffer
+-		buf.Must(buf.Error(buffer2.ReadFullFrom(buffer, cutAt)))
+-		buffers = append(buffers, buffer2)
++		buffers = append(buffers, takeBufferPrefix(buffer, cutAt, options))
+ 	}
+ 	buffers = append(buffers, buffer)
+ 	return buffers
+ }
++
++func takeBufferPrefix(buffer *buf.Buffer, size int, options N.ReadWaitOptions) *buf.Buffer {
++	prefix := options.NewBuffer()
++	buf.Must(buf.Error(prefix.ReadFullFrom(buffer, size)))
++	return prefix
++}
+diff --git a/transport/vless/vision/record.go b/transport/vless/vision/record.go
+new file mode 100644
+index 0000000..a079e45
+--- /dev/null
++++ b/transport/vless/vision/record.go
+@@ -0,0 +1,61 @@
++package vision
++
++import (
++	"encoding/binary"
++
++	"github.com/metacubex/mihomo/log"
++)
++
++type tlsRecordBoundary struct {
++	header      [5]byte
++	headerBytes int
++	remaining   int
++	invalid     bool
++}
++
++// consume tracks the inner stream across writes. When direct copy is allowed
++// and the current write has not carried non-application-data records, it
++// returns the offset just after the first complete TLS 1.3 application data record.
++func (r *tlsRecordBoundary) consume(data []byte, allowDirect *bool) int {
++	if r.invalid {
++		return 0
++	}
++	for offset := 0; offset < len(data); {
++		if r.headerBytes < len(r.header) {
++			n := copy(r.header[r.headerBytes:], data[offset:])
++			r.headerBytes += n
++			offset += n
++			if r.headerBytes < len(r.header) {
++				return 0
++			}
++			r.remaining = int(binary.BigEndian.Uint16(r.header[3:]))
++			const maxTLSCiphertext = (1 << 14) + 2048
++			if r.header[0] < 20 || r.header[0] > 24 || r.header[1] != 3 || r.header[2] > 3 ||
++				r.remaining > maxTLSCiphertext {
++				r.invalid = true
++				log.Debugln("XTLS Vision invalid inner TLS record header")
++				return 0
++			}
++		}
++		n := r.remaining
++		if available := len(data) - offset; n > available {
++			n = available
++		}
++		r.remaining -= n
++		offset += n
++		if r.header[0] != tlsApplicationDataStart[0] {
++			*allowDirect = false
++		}
++		if r.remaining == 0 {
++			r.headerBytes = 0
++			const maxTLS13Ciphertext = (1 << 14) + 256
++			size := binary.BigEndian.Uint16(r.header[3:])
++			// TLS 1.3 ciphertext contains at least the inner content type and a tag.
++			if *allowDirect && r.header[0] == tlsApplicationDataStart[0] && r.header[2] == 3 &&
++				size >= 17 && size <= maxTLS13Ciphertext {
++				return offset
++			}
++		}
++	}
++	return 0
++}
+diff --git a/transport/vless/vision/record_test.go b/transport/vless/vision/record_test.go
+new file mode 100644
+index 0000000..8521c5a
+--- /dev/null
++++ b/transport/vless/vision/record_test.go
+@@ -0,0 +1,267 @@
++package vision
++
++import (
++	"bytes"
++	"encoding/binary"
++	"net"
++	"testing"
++
++	N "github.com/metacubex/mihomo/common/net"
++)
++
++func TestVisionDirectWritePreservesTLSRecordBoundary(t *testing.T) {
++	largeRecord := testTLSRecord(23, 16401)
++	smallRecord := testTLSRecord(23, 50)
++	mediumRecord := testTLSRecord(23, 5000)
++	secondLargeRecord := testTLSRecord(23, 15000)
++	coalescedFirst := testTLSRecord(23, 3000)
++	coalescedSecond := testTLSRecord(23, 3000)
++	coalescedThird := testTLSRecord(23, 14000)
++
++	for _, tc := range []struct {
++		name        string
++		writes      [][]byte
++		wantWrapped []byte
++		wantRaw     []byte
++	}{
++		{
++			name:        "large buffer",
++			writes:      [][]byte{concatBytes(largeRecord, smallRecord)},
++			wantWrapped: largeRecord,
++			wantRaw:     smallRecord,
++		},
++		{
++			name:        "multiple reshaped records after switch",
++			writes:      [][]byte{concatBytes(mediumRecord, secondLargeRecord)},
++			wantWrapped: mediumRecord,
++			wantRaw:     secondLargeRecord,
++		},
++		{
++			name:        "coalesced small records before large record",
++			writes:      [][]byte{concatBytes(coalescedFirst, coalescedSecond, coalescedThird)},
++			wantWrapped: coalescedFirst,
++			wantRaw:     concatBytes(coalescedSecond, coalescedThird),
++		},
++		{
++			name: "fragmented header and body",
++			writes: func() [][]byte {
++				stream := concatBytes(largeRecord, smallRecord)
++				return [][]byte{stream[:3], stream[3:4096], stream[4096:]}
++			}(),
++			wantWrapped: largeRecord,
++			wantRaw:     smallRecord,
++		},
++		{
++			name:        "later write starts on record boundary",
++			writes:      [][]byte{largeRecord, smallRecord},
++			wantWrapped: largeRecord,
++			wantRaw:     smallRecord,
++		},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			outer, raw := new(visionTestConn), new(visionTestConn)
++			vc := newTestVisionConn(outer, raw)
++			for _, write := range tc.writes {
++				writeTestVisionBuffer(t, vc, write)
++			}
++
++			wrapped, commands := unpackVisionWire(t, outer.output.Bytes())
++			if len(commands) == 0 || commands[len(commands)-1] != commandPaddingDirect {
++				t.Fatalf("commands = %v, want trailing commandPaddingDirect", commands)
++			}
++			for _, cmd := range commands[:len(commands)-1] {
++				if cmd != commandPaddingContinue {
++					t.Fatalf("unexpected intermediate command %d in %v", cmd, commands)
++				}
++			}
++			if !bytes.Equal(wrapped, tc.wantWrapped) {
++				t.Fatalf("wrapped %d bytes, want %d", len(wrapped), len(tc.wantWrapped))
++			}
++			if !bytes.Equal(raw.output.Bytes(), tc.wantRaw) {
++				t.Fatalf("raw writer got %d bytes, want %d", raw.output.Len(), len(tc.wantRaw))
++			}
++		})
++	}
++}
++
++func TestTLSRecordBoundaryUsesRecordLengths(t *testing.T) {
++	handshake := testTLSRecord(22, 50)
++	handshake[2] = 1 // TLS 1.0 legacy record version in ClientHello.
++	record := testTLSRecord(23, 500)
++	copy(record[200:], testTLSRecord(23, 20)) // Header-shaped bytes inside a record.
++
++	var boundary tlsRecordBoundary
++	allowDirect := true
++	if got := boundary.consume(handshake, &allowDirect); got != 0 {
++		t.Fatalf("cut inside the handshake at %d", got)
++	}
++	if allowDirect {
++		t.Fatal("handshake record allowed direct switch in the same write")
++	}
++	allowDirect = true
++	if got := boundary.consume(record[:200], &allowDirect); got != 0 {
++		t.Fatalf("cut inside an incomplete record at %d", got)
++	}
++	if got := boundary.consume(record[200:], &allowDirect); got != len(record)-200 {
++		t.Fatalf("cut at %d, want %d", got, len(record)-200)
++	}
++}
++
++func TestVisionHandshakeFlightStaysPadded(t *testing.T) {
++	serverHello := testTLSRecord(22, 128)
++	ccs := testTLSRecord(20, 1)
++	encryptedExtensions := testTLSRecord(23, 128)
++	certificate := testTLSRecord(23, 9000)
++	finished := testTLSRecord(23, 64)
++
++	appData1 := testTLSRecord(23, 5000)
++	appData2 := testTLSRecord(23, 50)
++
++	for _, tc := range []struct {
++		name   string
++		flight []byte
++	}{
++		{
++			name:   "server handshake flight across reshaped buffers",
++			flight: concatBytes(serverHello, ccs, encryptedExtensions, certificate, finished),
++		},
++		{
++			name:   "client ccs and finished",
++			flight: concatBytes(ccs, finished),
++		},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			outer, raw := new(visionTestConn), new(visionTestConn)
++			vc := newTestVisionConn(outer, raw)
++
++			writeTestVisionBuffer(t, vc, tc.flight)
++			if mode := vc.writeMode.Load(); mode != modePadding {
++				t.Fatalf("handshake flight triggered premature switch: writeMode=%d", mode)
++			}
++			if raw.output.Len() != 0 {
++				t.Fatalf("raw writer received %d bytes during handshake flight", raw.output.Len())
++			}
++
++			writeTestVisionBuffer(t, vc, concatBytes(appData1, appData2))
++
++			wrapped, commands := unpackVisionWire(t, outer.output.Bytes())
++			if len(commands) < 2 || commands[len(commands)-1] != commandPaddingDirect {
++				t.Fatalf("commands = %v, want continue(s) followed by commandPaddingDirect", commands)
++			}
++			for _, cmd := range commands[:len(commands)-1] {
++				if cmd != commandPaddingContinue {
++					t.Fatalf("unexpected pre-direct command %d in %v", cmd, commands)
++				}
++			}
++			wantWrapped := concatBytes(tc.flight, appData1)
++			if !bytes.Equal(wrapped, wantWrapped) {
++				t.Fatalf("wrapped %d bytes, want %d", len(wrapped), len(wantWrapped))
++			}
++			if !bytes.Equal(raw.output.Bytes(), appData2) {
++				t.Fatalf("raw writer got %d bytes, want %d", raw.output.Len(), len(appData2))
++			}
++		})
++	}
++}
++
++func TestVisionInvalidInnerStreamEndsPaddingWithoutDirect(t *testing.T) {
++	outer, raw := new(visionTestConn), new(visionTestConn)
++	vc := newTestVisionConn(outer, raw)
++
++	first := []byte("not a valid tls record payload")
++	second := []byte("following unpadded outer payload")
++	writeTestVisionBuffer(t, vc, first)
++	if mode := vc.writeMode.Load(); mode != modeStream {
++		t.Fatalf("unexpected state after invalid stream: writeMode=%d, want %d", mode, modeStream)
++	}
++	writeTestVisionBuffer(t, vc, second)
++
++	wire := outer.output.Bytes()
++	if len(wire) < 5 {
++		t.Fatal("missing Vision header")
++	}
++	contentSize := int(binary.BigEndian.Uint16(wire[1:3]))
++	paddingSize := int(binary.BigEndian.Uint16(wire[3:5]))
++	blockSize := 5 + contentSize + paddingSize
++	if wire[0] != commandPaddingEnd || blockSize > len(wire) {
++		t.Fatalf("first block command=%d blockSize=%d total=%d", wire[0], blockSize, len(wire))
++	}
++	if !bytes.Equal(wire[5:5+contentSize], first) {
++		t.Fatalf("first payload = %q, want %q", wire[5:5+contentSize], first)
++	}
++	if !bytes.Equal(wire[blockSize:], second) {
++		t.Fatalf("trailing outer payload = %q, want %q", wire[blockSize:], second)
++	}
++	if raw.output.Len() != 0 {
++		t.Fatalf("raw writer unexpectedly received %d bytes", raw.output.Len())
++	}
++}
++
++func newTestVisionConn(outer, raw net.Conn) *Conn {
++	return &Conn{
++		Conn:           outer,
++		ExtendedWriter: N.NewExtendedWriter(outer),
++		netConn:        raw,
++		isTLS:          true,
++		isTLS12orAbove: true,
++		enableXTLS:     true,
++	}
++}
++
++func writeTestVisionBuffer(t *testing.T, vc *Conn, data []byte) {
++	t.Helper()
++	buffer := N.NewReadWaitOptions(nil, vc).NewBuffer()
++	if _, err := buffer.Write(data); err != nil {
++		t.Fatal(err)
++	}
++	if err := vc.WriteBuffer(buffer); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func unpackVisionWire(t *testing.T, wire []byte) (wrapped []byte, commands []byte) {
++	t.Helper()
++	for len(wire) > 0 {
++		if len(wire) < 5 {
++			t.Fatal("truncated Vision header")
++		}
++		cmd := wire[0]
++		contentSize := int(binary.BigEndian.Uint16(wire[1:3]))
++		paddingSize := int(binary.BigEndian.Uint16(wire[3:5]))
++		blockSize := 5 + contentSize + paddingSize
++		if blockSize > len(wire) {
++			t.Fatal("truncated Vision block")
++		}
++		wrapped = append(wrapped, wire[5:5+contentSize]...)
++		commands = append(commands, cmd)
++		if cmd == commandPaddingDirect && blockSize != len(wire) {
++			t.Fatal("outer write followed the direct command")
++		}
++		wire = wire[blockSize:]
++	}
++	return wrapped, commands
++}
++
++func concatBytes(slices ...[]byte) []byte {
++	var out []byte
++	for _, s := range slices {
++		out = append(out, s...)
++	}
++	return out
++}
++
++func testTLSRecord(recordType byte, payloadSize int) []byte {
++	record := bytes.Repeat([]byte{0x41}, 5+payloadSize)
++	record[0], record[1], record[2] = recordType, 3, 3
++	binary.BigEndian.PutUint16(record[3:5], uint16(payloadSize))
++	return record
++}
++
++type visionTestConn struct {
++	net.Conn
++	output bytes.Buffer
++}
++
++func (c *visionTestConn) Write(p []byte) (int, error) {
++	return c.output.Write(p)
++}
+diff --git a/transport/vless/vision/vision.go b/transport/vless/vision/vision.go
+index a77fba1..7d8469d 100644
+--- a/transport/vless/vision/vision.go
++++ b/transport/vless/vision/vision.go
+@@ -26,15 +26,13 @@ var ErrNotTLS13 = errors.New("XTLS Vision based on TLS 1.3 outer connection")
+ 
+ func NewConn(conn net.Conn, tlsConn net.Conn, userUUID uuid.UUID) (*Conn, error) {
+ 	c := &Conn{
+-		ExtendedReader:             N.NewExtendedReader(conn),
+-		ExtendedWriter:             N.NewExtendedWriter(conn),
+-		Conn:                       conn,
+-		userUUID:                   userUUID,
+-		packetsToFilter:            8,
+-		readProcess:                true,
+-		readFilterUUID:             true,
+-		writeFilterApplicationData: true,
+-		writeOnceUserUUID:          userUUID.Bytes(),
++		ExtendedReader:    N.NewExtendedReader(conn),
++		ExtendedWriter:    N.NewExtendedWriter(conn),
++		Conn:              conn,
++		userUUID:          userUUID,
++		packetsToFilter:   8,
++		readFilterUUID:    true,
++		writeOnceUserUUID: userUUID.Bytes(),
+ 	}
+ 	var t reflect.Type
+ 	var p unsafe.Pointer
+@@ -45,6 +43,7 @@ func NewConn(conn net.Conn, tlsConn net.Conn, userUUID uuid.UUID) (*Conn, error)
+ 			//log.Debugln("type tls")
+ 			tlsConn = underlying
+ 			c.netConn = underlying.NetConn()
++			c.isTLSOuter = true
+ 			t = reflect.TypeOf(underlying).Elem()
+ 			p = unsafe.Pointer(underlying)
+ 			break
+@@ -52,6 +51,7 @@ func NewConn(conn net.Conn, tlsConn net.Conn, userUUID uuid.UUID) (*Conn, error)
+ 			//log.Debugln("type tls")
+ 			tlsConn = underlying
+ 			c.netConn = underlying.NetConn()
++			c.isTLSOuter = true
+ 			t = reflect.TypeOf(underlying).Elem()
+ 			p = unsafe.Pointer(underlying)
+ 			break
+@@ -59,6 +59,7 @@ func NewConn(conn net.Conn, tlsConn net.Conn, userUUID uuid.UUID) (*Conn, error)
+ 			//log.Debugln("type *tlsC.Conn")
+ 			tlsConn = underlying
+ 			c.netConn = underlying.NetConn()
++			c.isTLSOuter = true
+ 			t = reflect.TypeOf(underlying).Elem()
+ 			p = unsafe.Pointer(underlying)
+ 			break
+@@ -66,6 +67,7 @@ func NewConn(conn net.Conn, tlsConn net.Conn, userUUID uuid.UUID) (*Conn, error)
+ 			//log.Debugln("type *tlsC.UConn")
+ 			tlsConn = underlying
+ 			c.netConn = underlying.NetConn()
++			c.isTLSOuter = true
+ 			t = reflect.TypeOf(underlying.Conn).Elem()
+ 			//log.Debugln("t:%v", t)
+ 			p = unsafe.Pointer(underlying.Conn)
+@@ -74,6 +76,7 @@ func NewConn(conn net.Conn, tlsConn net.Conn, userUUID uuid.UUID) (*Conn, error)
+ 			//log.Debugln("type *encryption.CommonConn")
+ 			tlsConn = underlying
+ 			c.netConn = underlying.Conn
++			c.isTLSOuter = false
+ 			t = reflect.TypeOf(underlying).Elem()
+ 			p = unsafe.Pointer(underlying)
+ 			break

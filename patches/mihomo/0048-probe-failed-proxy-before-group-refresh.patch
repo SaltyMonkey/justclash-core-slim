@@ -106,7 +106,7 @@ index eed45e0..c8df1a5 100644
  	}
  
  	if gb.testTimeout == 0 {
-@@ -262,49 +277,117 @@ func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus uti
+@@ -262,49 +277,120 @@ func (gb *GroupBase) URLTest(ctx context.Context, url string, expectedStatus uti
  	}
  }
  
@@ -166,6 +166,9 @@ index eed45e0..c8df1a5 100644
 -			}
 +		}
 +		shouldTrigger := gb.failedTimes >= gb.maxFailedTimes
++		if shouldTrigger {
++			gb.failedTimes = 0
++		}
 +		gb.failedTestMux.Unlock()
 +
 +		if shouldTrigger {
@@ -182,10 +185,10 @@ index eed45e0..c8df1a5 100644
 +		return
 +	}
 +	defer func() {
-+		gb.failedTesting.Store(false)
 +		gb.failedTestMux.Lock()
 +		gb.failedTimes = 0
 +		gb.failedTestMux.Unlock()
++		gb.failedTesting.Store(false)
 +	}()
 +
 +	if gb.testURL == "" {
@@ -244,7 +247,7 @@ index eed45e0..c8df1a5 100644
  	wg := sync.WaitGroup{}
  	for _, proxyProvider := range gb.providers {
  		wg.Add(1)
-@@ -316,12 +399,15 @@ func (gb *GroupBase) healthCheck() {
+@@ -316,12 +402,15 @@ func (gb *GroupBase) healthCheck() {
  	}
  
  	wg.Wait()

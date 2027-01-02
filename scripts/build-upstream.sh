@@ -389,13 +389,20 @@ statuses in URLTest return zero delay and an error while marking only that URL
 unhealthy (upstream PR #3648), and unified-delay keeps the first HEAD delay when
 the second HEAD fails (upstream PR #3623).
 
-Proxy delay API requests derive their context from r.Context(), parse timeout as
-a signed 32-bit integer (upstream PR #3622), and return 504 only when ctx
-expired without a valid delay result (upstream PR #3623). Streaming WebSocket
-controller endpoints read client frames after hijack, answer Ping, ignore Pong,
-acknowledge Close, serialize writes, and bound control replies and count
-snapshots to 5 seconds (upstream PR #3624).
+/memory reports actual usage from the first message (channel variants live under
+\`patches/mihomo/alpha/\` and \`patches/mihomo/stable/\` to stay compatible with
+upstream Alpha's \`LocalClient\` commits \`1b9d959\`/\`59d8e46\`). Proxy delay API
+requests derive their context from r.Context(), parse timeout as a signed 32-bit
+integer (upstream PR #3622), and return 504 only when ctx expired without a
+valid delay result (upstream PR #3623). Streaming WebSocket controller
+endpoints read client frames after hijack, answer Ping, ignore Pong, acknowledge
+Close, serialize writes, and bound control replies and count snapshots to 5
+seconds (upstream PR #3624).
 
+DoQ coalesces concurrent cold dials and tracks stream ownership so errors on
+retired connections cannot evict replacements (\`patches/mihomo/alpha/0042\` is
+rebased onto upstream PR #3741 at 449589c to keep upstream's cancellation
+handling intact; \`patches/mihomo/stable/0042\` keeps the \`v1.19.36\` variant).
 SOCKS5 ClientHandshake rejects non-zero REP reply codes before reading the
 bound address (upstream PR #3673), and SOCKS5 UDP decoding bounds reads to
 b[:n]. gRPC (gun) streams derive a per-stream cancelable context and cancel it
@@ -410,14 +417,30 @@ VLESS, VMess (AEAD URI and legacy base64 JSON), and Trojan, enabling
 \`headerType=http\` handling on \`raw\` VLESS and VMess links while keeping
 omitted Trojan \`network\` fields unset.
 
-Browser User-Agent generators follow the two-week Chrome and Firefox release
-cycles and fix MSEdgeUA spacing (Xray-core PR #7725); common/convert/util.go
-reuses them instead of the legacy Chrome 5-70 list. REALITY and JLS fallbacks
+REALITY \`support-x25519mlkem768\` uses \`*bool\` and defaults to true when
+omitted in YAML or share links; explicit false still disables X25519MLKEM768 for
+legacy servers.
+
+VLESS Vision synchronizes read/write/filter state, coordinates Close with
+beginDirect(), and makes listener/sing_vless FrontHeadroom race-free (upstream
+PR #3386, Vision commit). Direct switching emits commandPaddingDirect only on
+complete inner TLS 1.3 application-data record boundaries (upstream PR #3578,
+adapting Xray-core PR #7452), and outer TLS direct reads are wrapped in
+directFrameReader to avoid misreading a leading raw 0x15 byte as a TLS alert
+(read side of upstream PR #3696).
+
+On Alpha, upstream PR #3725 (fb6f531e28, adapting Xray-core PR #7725) updates
+browser User-Agent generators for the two-week Chrome and Firefox release cycles
+and fixes MSEdgeUA spacing, and \`patches/mihomo/alpha/0067b\` keeps reusing
+them in common/convert/util.go instead of the legacy Chrome 5-70 list (the
+original 0067 patch is in \`patches/disabled/\`). REALITY and JLS fallbacks
 send browser navigation headers via xhttp.TryDefaultHeadersWith(..., "nav")
-instead of bare uTLS labels. BuildWebsocketHandshakeState drops HTTP/2 ALPS
-extensions when WebSocket forces HTTP/1.1 (Xray-core PR #7539), and uTLS
-clients (including REALITY and JLS) set DynamicRecordSizingDisabled = true
-(Xray-core PR #7661; handshake timeout and close_notify handling are unchanged).
+instead of bare uTLS labels. On Alpha, upstream PR #3724 (80aa9083e2, adapting
+Xray-core PR #7539) drops HTTP/2 ALPS extensions in BuildWebsocketHandshakeState
+when WebSocket forces HTTP/1.1 (the original 0064 patch is in
+\`patches/disabled/\`). uTLS clients (including REALITY and JLS) set
+DynamicRecordSizingDisabled = true (Xray-core PR #7661; handshake timeout and
+close_notify handling are unchanged).
 
 This modified source is distributed under GPL-3.0. See \`LICENSE\` for the full
 license text. Original copyright and license notices remain in effect.
@@ -667,16 +690,18 @@ fi
   echo "- Rejected reloads with a different fake-IP range preserve active mappings. WireGuard replacement waits for the previous device to close."
   echo "- Dial-failure health checks probe the failing node first and only refresh that group's remaining filtered members when it stays dead, sharing the deduplicated probe controller (20-probe global limit). \`HealthCheck.proxies\` is guarded by \`hc.mu\` and snapshotted once per round (upstream PR #3239)."
   echo "- \`URLTest\` reports unexpected HTTP statuses with zero delay and an error for that URL (upstream PR #3648), and \`unified-delay\` preserves the first HEAD delay when the second HEAD fails (upstream PR #3623)."
-  echo "- Proxy delay API requests cancel on disconnect, parse \`timeout\` as int32 (upstream PR #3622), and return \`504\` only when \`ctx\` expired without a valid delay result (upstream PR #3623). Streaming WebSocket endpoints handle client \`Ping\`/\`Pong\`/\`Close\` frames with 5-second control/snapshot bounds (upstream PR #3624)."
-  echo "- SOCKS5 \`ClientHandshake\` rejects non-zero \`REP\` reply codes (upstream PR #3673), and SOCKS5 UDP decoding bounds reads to \`b[:n]\`. gRPC (\`gun\`) streams cancel per-stream contexts on \`RoundTrip\` error or \`Conn.Close()\` (upstream PR #3212)."
+  echo "- \`/memory\` reports actual usage from the first message (\`alpha/0016\` and \`alpha/0045\` are rebased onto upstream Alpha's \`LocalClient\` commits \`1b9d959\`/\`59d8e46\`; \`stable/\` keeps the \`v1.19.36\` variants). Proxy delay API requests cancel on disconnect, parse \`timeout\` as int32 (upstream PR #3622), and return \`504\` only when \`ctx\` expired without a valid delay result (upstream PR #3623). Streaming WebSocket endpoints handle client \`Ping\`/\`Pong\`/\`Close\` frames with 5-second control/snapshot bounds (upstream PR #3624)."
+  echo "- DoQ coalesces concurrent cold dials and tracks stream ownership (\`alpha/0042\` is rebased onto upstream PR #3741 to keep upstream's cancellation handling intact). SOCKS5 \`ClientHandshake\` rejects non-zero \`REP\` reply codes (upstream PR #3673), and SOCKS5 UDP decoding bounds reads to \`b[:n]\`. gRPC (\`gun\`) streams cancel per-stream contexts on \`RoundTrip\` error or \`Conn.Close()\` (upstream PR #3212)."
   echo "- Sniffer skip caching ignores zero-byte EOF/closed pre-connects before initial payload bytes arrive."
   echo "- UI archive downloads require HTTP 2xx status codes, enforce a 48 MiB archive limit, and limit extraction to 10,000 entries."
   echo "- The periodic GEO updater keeps running after failed startup checks/updates (retrying after half the interval on failures), and initial geodata downloads verify HTTP 2xx status codes before creating the target file."
   echo "- XHTTP applies path/query splitting, zero-ended range defaults, Xray defaults for omitted \`x-padding-obfs-mode\` fields on both client and server (upstream PRs #3645 and #3647), numeric/string extra imports, and download XMUX settings."
   echo "- XHTTP HTTP/2 transports coalesce concurrent cold or stalled dials per address with TCP-progress and backup-dial timers so \`reuse-settings\` \`max-connections\` bounds underlying sockets as well as HTTP transports, and set \`request.GetBody\` on \`packet-up\` bodies for H2 \`REFUSED_STREAM\` retries."
   echo "- HTTP/2 send scratch buffers are capped at 32 KiB per stream and closed-connection timers are stopped (\`http v0.1.8\` \`h2_bundle.go\` + \`http2/transport.go\` on stable; unified \`internal/http2/transport.go\` health-check timer on Alpha)."
-  echo "- Browser User-Agent generators follow the two-week Chrome and Firefox cycles and fix \`MSEdgeUA\` spacing (Xray-core PR #7725); \`common/convert/util.go\` reuses them instead of the legacy Chrome 5-70 list. REALITY and JLS fallbacks send browser navigation headers instead of bare uTLS labels."
-  echo "- WebSocket handshakes drop HTTP/2 ALPS extensions when forcing HTTP/1.1 (Xray-core PR #7539), and uTLS clients (including REALITY and JLS) set \`DynamicRecordSizingDisabled = true\` (Xray-core PR #7661; handshake timeout and \`close_notify\` handling are unchanged)."
+  echo "- On Alpha, upstream PR #3725 (Xray-core PR #7725) provides the two-week Chrome and Firefox User-Agent cycles and \`MSEdgeUA\` spacing fix, and \`alpha/0067b\` reuses them in \`common/convert/util.go\` instead of the legacy Chrome 5-70 list (\`0067\` is in \`patches/disabled/\`). REALITY and JLS fallbacks send browser navigation headers instead of bare uTLS labels."
+  echo "- On Alpha, upstream PR #3724 (Xray-core PR #7539) drops HTTP/2 ALPS extensions when WebSocket forces HTTP/1.1 (\`0064\` is in \`patches/disabled/\`). uTLS clients (including REALITY and JLS) set \`DynamicRecordSizingDisabled = true\` (Xray-core PR #7661; handshake timeout and \`close_notify\` handling are unchanged)."
+  echo "- REALITY \`support-x25519mlkem768\` uses \`*bool\` and defaults to \`true\` when omitted in YAML or share links; explicit \`false\` still disables it for legacy servers."
+  echo "- VLESS Vision synchronizes read/write/filter state, coordinates \`Close\` with \`beginDirect()\`, and keeps \`listener/sing_vless\` \`FrontHeadroom\` race-free (upstream PR #3386, Vision commit), switches to direct copy only on complete inner TLS 1.3 application-data record boundaries (upstream PR #3578 / Xray-core PR #7452), and guards outer TLS direct reads against a leading raw \`0x15\` byte (read side of upstream PR #3696)."
   echo "- Share-link conversion normalizes Xray's \`raw\` transport to \`tcp\` across VLESS, VMess (AEAD URI and legacy base64 JSON), and Trojan, enabling \`headerType=http\` handling on \`raw\` VLESS and VMess links while keeping omitted Trojan \`network\` fields unset."
   echo "- Default uTLS profiles select Chrome 159 (shared Chrome 155-based spec), Edge 158 (shared with Edge 157, Chrome spec with \`trust_anchors\` removed), Firefox 162 (shared with Firefox 156, 160, and 161), and iOS 26 (Safari 26.3 preset); the \`random\` fingerprint pool selects Chrome (65%), Safari (20%), Edge (10%), or Firefox (5%). uTLS keeps the private keys for secondary classical shares, uniformly shuffles movable Chrome extensions, and includes targeted fixes and Go 1.26/1.27 stdlib cleanups for ECH error/PSK/padding/skip handling, resumption chain verification (\`InsecureSkipTimeVerify\` and empty \`dnsName\`), compressed certificate validation, \`handleKeyUpdate\`/\`retryCount\`, \`X509KeyPair\` \`cert.Leaf\`, \`ConnectionState.LocalCertificate\`, allocation-free Go 1.21+ \`readAtLeast\`, \`verifyHandshakeSignature\` hash availability, \`supportsCurve\`, \`KeyLogWriter\` error wrapping, PKCS#8-first \`parsePrivateKey\`, disabled RSA-kex/3DES cipher suites (retaining \`TLS_RSA_WITH_AES_128_CBC_SHA256\`), and TLS 1.2 default server \`MinVersion\`."
   echo "- Default builds use MetaCubeX Go 1.27. Chrome and Edge advertise ML-DSA on all supported Go versions, while standard TLS connections gate ML-DSA in both \`signature_algorithms\` and \`signature_algorithms_cert\` on TLS 1.3 \`MaxVersion\`. Client and \`utls.Server\` TLS 1.3 handshakes with ML-DSA authentication require Go 1.27 or later and explicitly reject ML-DSA server/mTLS certificates and \`ServerKeyExchange\` schemes below TLS 1.3; \`generate_cert.go\` adds \`--mldsa\`."
